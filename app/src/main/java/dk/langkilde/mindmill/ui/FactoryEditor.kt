@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -19,6 +21,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -30,9 +33,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import dk.langkilde.mindmill.remote.FactoryConfig
+import dk.langkilde.mindmill.remote.FactoryDelivery
 import dk.langkilde.mindmill.remote.FactoryDraft
 import dk.langkilde.mindmill.remote.FactoryOption
 import dk.langkilde.mindmill.remote.RemoteException
@@ -168,9 +173,11 @@ fun FactoryEditorScreen(nav: Nav, id: String?, duplicate: Boolean) {
             TextButton(enabled = asking, onClick = { set(d.withCustomAsks(asks + FactoryDraft.CustomAsk.new(""))) }) { Text("Add a moment to ask") }
         }
 
-        SectionCard("Delivery") {
-            SwitchRow("Open pull requests", d.openPRs, { set(d.setBool("openPRs", it)) })
-            SwitchRow("Also complete (merge) them", d.completePRs, { set(d.setBool("completePRs", it)) }, enabled = d.openPRs)
+        SectionCard("When the code is done") {
+            val current = d.delivery(options.delivery)
+            Column(Modifier.selectableGroup()) {
+                options.delivery.forEach { o -> DeliveryRow(o, o == current) { set(d.withDelivery(o)) } }
+            }
         }
 
         SectionCard("How long it runs") {
@@ -292,6 +299,23 @@ private fun StrategyRuleRow(
         }
         ChoiceField("Use", r.strategy, strategies) { onChange(r.with(strategy = it)) }
         HorizontalDivider(Modifier.padding(top = 6.dp))
+    }
+}
+
+/** One way to deliver finished code, picked like a radio button: its title, and what it does in a sentence. */
+@Composable
+private fun DeliveryRow(o: FactoryDelivery, selected: Boolean, onPick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().selectable(selected, role = Role.RadioButton, onClick = onPick).padding(vertical = 6.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        RadioButton(selected = selected, onClick = null, modifier = Modifier.padding(end = 12.dp, top = 2.dp))
+        Column(Modifier.weight(1f)) {
+            Text(o.title, style = MaterialTheme.typography.bodyLarge)
+            if (o.summary.isNotBlank()) {
+                Text(o.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
     }
 }
 

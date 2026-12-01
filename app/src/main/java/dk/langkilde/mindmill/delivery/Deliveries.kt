@@ -15,6 +15,7 @@ import dk.langkilde.mindmill.remote.BinaryFrame
 import dk.langkilde.mindmill.remote.RemoteException
 import dk.langkilde.mindmill.remote.RpcChannel
 import dk.langkilde.mindmill.remote.bool
+import dk.langkilde.mindmill.remote.double
 import dk.langkilde.mindmill.remote.int
 import dk.langkilde.mindmill.remote.jsonOf
 import dk.langkilde.mindmill.remote.long
@@ -52,9 +53,17 @@ data class Delivery(
     val hasLog: Boolean = false,
     /** The Build session whose version was built; null for the Mac's own copy. */
     val session: String? = null,
+    /** When the Mac started it, in seconds since 1970. */
+    val created: Double? = null,
+    /** Which build of its target it is: 1, 2, 3…; null from a Mac that doesn't count them. */
+    val number: Int? = null,
 ) {
+    /** "Build 12 · today 14:32": tells this build from the others of its target. */
+    val label: String? get() = BuildLabel.of(number, created)
+
     val isBuilding get() = state == "building"
     val hasFailed get() = state == "failed"
+    val canInstall get() = kind == "apk" && !isBuilding && !hasFailed
 
     companion object {
         /** A delivery this phone can use; null for one meant for another platform (an iPhone's build, TestFlight). */
@@ -66,6 +75,7 @@ data class Delivery(
                 title = o.string("title") ?: "Delivery", url = o.string("url"), size = o.long("size"),
                 state = o.string("state"), message = o.string("message"),
                 hasLog = o.bool("hasLog") == true, session = o.text("session")?.takeIf { it.isNotBlank() },
+                created = o.double("created"), number = o.int("number")?.takeIf { it > 0 },
             )
         }
 
@@ -80,7 +90,33 @@ sealed interface InstallStep {
     data class Downloading(val bytes: Long, val of: Long?) : InstallStep
     data object Installing : InstallStep
     data object Installed : InstallStep
-    data class Failed(val message: String) : InstallStep
+    /** [uninstall]: the app already on the phone that has to go before this build can install. */
+    data class Failed(val message: String, val uninstall: String? = null) : InstallStep
+}
+
+/** Why Android didn't install a build, in plain words, and whether the copy already on the phone is in the way. */
+object InstallProblem {
+    private const val STATUS_FAILURE_CONFLICT = 5
+
+    fun blocking(status: Int?, said: String?, pkg: String?): String? {
+        val keyOrVersion = said != null && (said.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") ||
+            said.contains("signatures do not match", ignoreCase = true) || said.contains("INSTALL_FAILED_VERSION_DOWNGRADE"))
+        if (!keyOrVersion && status != STATUS_FAILURE_CONFLICT) return null
+        return said?.let { Regex("""[Ee]xisting package ([\w.]+)""").find(it)?.groupValues?.get(1) } ?: pkg?.takeIf { it.isNotBlank() }
+    }
+
+    fun explain(status: Int?, said: String?, pkg: String?): String {
+        val app = blocking(status, said, pkg) ?: pkg ?: "this app"
+        return when {
+            said?.contains("INSTALL_FAILED_VERSION_DOWNGRADE") == true ->
+                "This phone has a newer version of $app than this build. Uninstall that copy first: its data on this phone goes with it."
+            blocking(status, said, pkg) != null ->
+                "This phone already has $app, signed with another key (from the Play Store or another computer, say). " +
+                    "Android only updates an app signed with the same key, so uninstall that copy first: its data on this phone goes with it."
+            said.isNullOrBlank() -> "The install was cancelled or failed."
+            else -> said
+        }
+    }
 }
 
 /** Test deliveries from the Mac: APKs to install, links and previews to open. */
@@ -93,16 +129,49 @@ class Deliveries(private val context: Context, private val rpc: RpcChannel, priv
 
     fun canInstall(): Boolean = context.packageManager.canRequestPackageInstalls()
 
-    fun merge(items: List<Delivery>) = _list.update { old ->
-        (items + old).distinctBy { it.id }
+    fun merge(items: List<Delivery>) {
+        _list.update { old -> (items + old).distinctBy { it.id } }
+        installPending()
     }
 
-    fun arrived(d: Delivery) = _list.update { old -> listOf(d) + old.filter { it.id != d.id } }
+    /** A `test.delivery` event: a build is ready. It says less than `test.status`, so what the list knew stays. */
+    fun arrived(d: Delivery) {
+        _list.update { old ->
+            val was = old.firstOrNull { it.id == d.id }
+            val now = d.copy(
+                created = d.created ?: was?.created ?: (System.currentTimeMillis() / 1000.0),
+                number = d.number ?: was?.number,
+                session = d.session ?: was?.session,
+                hasLog = d.hasLog || was?.hasLog == true,
+                state = d.state ?: was?.state?.takeIf { it != "building" },
+            )
+            listOf(now) + old.filter { it.id != d.id }
+        }
+        installPending()
+    }
+
+    private val pending = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    /** A build this phone asked for: it installs as soon as the Mac lists it as built. */
+    fun installWhenReady(id: String) {
+        pending += id
+        installPending()
+    }
+
+    private fun installPending() {
+        val ready = _list.value.filter { it.id in pending && it.canInstall && it.state != "installed" }
+        ready.forEach { d ->
+            pending -= d.id
+            if (_steps.value[d.id] == null) install(d)
+        }
+        _list.value.filter { it.id in pending && it.hasFailed }.forEach { pending -= it.id }
+    }
 
     /** Another Mac is active: its builds and previews aren't this one's. */
     fun clear() {
         _list.value = emptyList()
         _steps.value = emptyMap()
+        pending.clear()
     }
 
     fun install(d: Delivery) {
@@ -167,8 +236,11 @@ class Deliveries(private val context: Context, private val rpc: RpcChannel, priv
         }
     }
 
-    fun installFinished(delivery: String, ok: Boolean, message: String?) {
-        set(delivery, if (ok) InstallStep.Installed else InstallStep.Failed(message ?: "The install didn't finish."))
+    fun installFinished(delivery: String, ok: Boolean, message: String?, status: Int? = null, pkg: String? = null) {
+        set(delivery, if (ok) InstallStep.Installed else InstallStep.Failed(
+            if (message == null && status == null) "The install didn't finish." else InstallProblem.explain(status, message, pkg),
+            InstallProblem.blocking(status, message, pkg),
+        ))
         File(File(context.cacheDir, "deliveries"), "${delivery.filter { it.isLetterOrDigit() || it == '-' }}.apk").delete()
         report(delivery, ok, message)
     }
@@ -238,6 +310,8 @@ class InstallResultReceiver : BroadcastReceiver() {
             PackageInstaller.STATUS_SUCCESS -> app.deliveries.installFinished(delivery, true, null)
             else -> app.deliveries.installFinished(
                 delivery, false, intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "The install was cancelled or failed.",
+                status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE),
+                pkg = intent.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME),
             )
         }
     }

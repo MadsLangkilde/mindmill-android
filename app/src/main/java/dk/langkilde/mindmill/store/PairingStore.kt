@@ -135,11 +135,13 @@ data class AppSettings(
     val wallpaperColours: Boolean = false,
     /** Picking a scope on the phone also makes it the Mac's current one (`project.select`). */
     val alsoSwitchMac: Boolean = false,
+    /** A factory's board as one list to scroll down, instead of lanes side by side. */
+    val factoryBoardList: Boolean = false,
 ) {
     fun toJson(): JsonObject = jsonOf(
         FIELD_KEYLESS_ONLY to keylessOnly,
         FIELD_ROUTE_HEADSET to routeToHeadset, FIELD_MEETING_SCREENS to meetingAutoScreens, FIELD_MODE to mode,
-        FIELD_WALLPAPER to wallpaperColours, FIELD_ALSO_SWITCH_MAC to alsoSwitchMac,
+        FIELD_WALLPAPER to wallpaperColours, FIELD_ALSO_SWITCH_MAC to alsoSwitchMac, FIELD_FACTORY_BOARD_LIST to factoryBoardList,
     )
 
     companion object {
@@ -149,7 +151,9 @@ data class AppSettings(
         const val FIELD_MODE = "mode"
         const val FIELD_WALLPAPER = "wallpaperColours"
         const val FIELD_ALSO_SWITCH_MAC = "alsoSwitchMac"
-        val FIELDS = setOf(FIELD_KEYLESS_ONLY, FIELD_ROUTE_HEADSET, FIELD_MEETING_SCREENS, FIELD_MODE, FIELD_WALLPAPER, FIELD_ALSO_SWITCH_MAC)
+        const val FIELD_FACTORY_BOARD_LIST = "factoryBoardList"
+        val FIELDS = setOf(FIELD_KEYLESS_ONLY, FIELD_ROUTE_HEADSET, FIELD_MEETING_SCREENS, FIELD_MODE, FIELD_WALLPAPER, FIELD_ALSO_SWITCH_MAC,
+            FIELD_FACTORY_BOARD_LIST)
 
         /** Before several Macs, the one scope lived here; it moves to the migrated Mac. */
         const val LEGACY_FIELD_SCOPE = "scope"
@@ -161,6 +165,7 @@ data class AppSettings(
             mode = o.string(FIELD_MODE) ?: "plan",
             wallpaperColours = o.bool(FIELD_WALLPAPER) ?: false,
             alsoSwitchMac = o.bool(FIELD_ALSO_SWITCH_MAC) ?: false,
+            factoryBoardList = o.bool(FIELD_FACTORY_BOARD_LIST) ?: false,
         )
     }
 }

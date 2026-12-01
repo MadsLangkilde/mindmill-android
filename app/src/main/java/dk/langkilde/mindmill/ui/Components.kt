@@ -192,8 +192,8 @@ fun InfoChip(text: String) {
     }
 }
 
-/** What state something is in, with the same colours everywhere: needs you, running, done, failed, idle. */
-enum class Status { NEEDS_YOU, RUNNING, DONE, FAILED, IDLE }
+/** What state something is in, with the same colours everywhere: needs you, running, done, failed, idle, held up. */
+enum class Status { NEEDS_YOU, RUNNING, DONE, FAILED, IDLE, WAITING }
 
 @Composable
 fun statusColors(status: Status): StatusColors = when (status) {
@@ -202,12 +202,15 @@ fun statusColors(status: Status): StatusColors = when (status) {
     Status.DONE -> extras.done
     Status.FAILED -> extras.failed
     Status.IDLE -> extras.idle
+    Status.WAITING -> extras.waiting
 }
 
 /** A small pill with a dot and the status in words; colour is never the only signal. */
 @Composable
-fun StatusChip(text: String, status: Status, modifier: Modifier = Modifier) {
-    val c = statusColors(status)
+fun StatusChip(text: String, status: Status, modifier: Modifier = Modifier) = StatusChip(text, statusColors(status), modifier)
+
+@Composable
+fun StatusChip(text: String, c: StatusColors, modifier: Modifier = Modifier) {
     Surface(shape = CircleShape, color = c.container, contentColor = c.content, modifier = modifier) {
         Row(Modifier.padding(start = 8.dp, end = 10.dp, top = 3.dp, bottom = 3.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(7.dp).background(c.dot, CircleShape))

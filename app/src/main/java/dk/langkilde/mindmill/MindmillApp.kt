@@ -25,6 +25,7 @@ import dk.langkilde.mindmill.remote.Scopes
 import dk.langkilde.mindmill.remote.SkillInfo
 import dk.langkilde.mindmill.remote.TestSources
 import dk.langkilde.mindmill.remote.TestTarget
+import dk.langkilde.mindmill.remote.Usage
 import dk.langkilde.mindmill.remote.bool
 import dk.langkilde.mindmill.remote.deliverTest
 import dk.langkilde.mindmill.remote.jsonOf
@@ -209,6 +210,7 @@ class MindmillApp : Application() {
                     if (connection.active?.scope == null) s.hello.scope?.let { setScope(it) }
                     loadReviewCards()
                     scope.launch { runCatching { fetchVoiceConfig() } }
+                    scope.launch { loadUsage() }
                 }
                 if (!connected && wasConnected && voice.ui.value.active) voice.end()
                 if (!connected && wasConnected) liveChat.end()
@@ -315,9 +317,11 @@ class MindmillApp : Application() {
         _voiceConfig.value = null
         forgetSkills()
         _reviewCards.value = emptyList()
+        _usage.value = null
         _notice.value = null
         deliveries.clear()
         _buildsStarting.value = emptySet()
+        _buildProblems.value = emptyMap()
         buildFrom.clear()
         _instancesMissing.value = false
         _refresh.update { it + 1 }
@@ -426,6 +430,13 @@ class MindmillApp : Application() {
     /** Test targets the phone asked the Mac to build, until the Mac answers. */
     val buildsStarting: StateFlow<Set<String>> = _buildsStarting
 
+    private val _buildProblems = MutableStateFlow<Map<String, String>>(emptyMap())
+    /** Why asking the Mac for a build failed before it made one, per target, until the next ask. */
+    val buildProblems: StateFlow<Map<String, String>> = _buildProblems
+
+    /** Test is on screen: its cards show how builds go, so no notice repeats it. */
+    @Volatile var testScreenVisible = false
+
     /**
      * Asks the Mac to build [target] and deliver it to test (`test.deliver`). A build takes minutes, so the answer is
      * awaited far longer than other requests; meanwhile the Test screen lists it as building.
@@ -433,8 +444,12 @@ class MindmillApp : Application() {
     fun requestTestBuild(target: TestTarget, scopeId: String?, session: String? = null) {
         if (target.id in _buildsStarting.value) return
         _buildsStarting.update { it + target.id }
+        _buildProblems.update { it - target.id }
         val mac = connection.pairedMacName ?: "the Mac"
-        done("Building ${target.title} on $mac. It shows up on Test when it's ready.")
+        val apk = target.kind == "apk"
+        if (!testScreenVisible) {
+            done("Building ${target.title} on $mac. " + if (apk) "It installs on this phone when it's ready." else "Test has it when it's ready.", "Open Test", "test")
+        }
         scope.launch {
             kotlinx.coroutines.delay(1_500)
             bumpRefresh()
@@ -443,18 +458,64 @@ class MindmillApp : Application() {
             val runner = ActionRunner({ m, p -> call(m, p, TEST_BUILD_TIMEOUT_MS) }, confirmations::ask)
             try {
                 val o = runner.deliverTest(target.id, scopeId, session)
-                when (o.status) {
-                    ActionOutcome.Status.DONE -> done(o.speech.ifBlank { "Delivered ${target.title}." })
-                    ActionOutcome.Status.FAILED -> done(o.speech.ifBlank { "Building ${target.title} didn't work." }, error = true)
+                val id = o.data.text("id")
+                val failed = o.data.string("state") == "failed"
+                if (o.status == ActionOutcome.Status.DONE && id != null && !failed && (o.data.string("kind") ?: target.kind) == "apk") {
+                    deliveries.installWhenReady(id)
+                }
+                if (o.status == ActionOutcome.Status.FAILED && id == null) {
+                    _buildProblems.update { it + (target.id to o.speech.ifBlank { "Building ${target.title} didn't work." }) }
+                }
+                if (!testScreenVisible) when (o.status) {
+                    ActionOutcome.Status.DONE -> when {
+                        failed -> done(o.speech.ifBlank { "Building ${target.title} didn't work." }, "Open Test", "test", error = true)
+                        apk -> done("Built ${target.title}. Installing it on this phone…", "Open Test", "test")
+                        else -> done(o.speech.ifBlank { "Delivered ${target.title}." }, "Open Test", "test")
+                    }
+                    ActionOutcome.Status.FAILED -> done(o.speech.ifBlank { "Building ${target.title} didn't work." }, "Open Test", "test", error = true)
                     ActionOutcome.Status.CANCELLED -> done("Cancelled.")
                     ActionOutcome.Status.NEEDS_CONFIRMATION -> Unit
                 }
             } catch (e: Exception) {
-                done(e.userMessage(), error = true)
+                _buildProblems.update { it + (target.id to e.userMessage()) }
+                if (!testScreenVisible) done(e.userMessage(), "Open Test", "test", error = true)
             } finally {
                 _buildsStarting.update { it - target.id }
                 bumpRefresh()
             }
+        }
+    }
+
+    private val _usage = MutableStateFlow<Usage?>(null)
+    /** `usage.get` as last heard, kept fresh by `usage.changed`; null until the Mac answers, and from a Mac older than it. */
+    val usage: StateFlow<Usage?> = _usage
+
+    private var limitNotice: Long? = null
+
+    /** A usage limit is reached: nothing can be sent to a session until it resets. */
+    val limited: Boolean get() = _usage.value?.limited == true
+
+    /** `usage.get`. A Mac without it has no usage to show, which isn't a problem to tell the user about. */
+    suspend fun loadUsage() {
+        try {
+            _usage.value = Usage.parse(call("usage.get"))
+        } catch (e: RemoteException) {
+            if (e.isUnknownMethod) _usage.value = null
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Says why a message wasn't sent: a reached usage limit in the notice under the top bar (and the limit banner and
+     * message boxes catch up), anything else at the bottom.
+     */
+    fun notSent(e: Throwable) {
+        if (e is RemoteException && e.isLimited) {
+            show(e.userMessage())
+            limitNotice = _notice.value?.id
+            scope.launch { loadUsage() }
+        } else {
+            done("Not sent: ${e.userMessage()}", error = true)
         }
     }
 
@@ -514,6 +575,9 @@ class MindmillApp : Application() {
             }
     }
 
+    /** A session's or factory's work waits for a verdict; a build someone just asked for is only that build. */
+    fun isForReview(card: JsonObject) = card.string("session") != null || card.string("factory") != null
+
     fun dropReviewCard(id: String) = _reviewCards.update { list -> list.filter { it.text("id") != id } }
 
     private fun updateMic() = MicService.update(this, micForVoice, micForMeeting, micForLive.first, micForLive.second)
@@ -527,12 +591,14 @@ class MindmillApp : Application() {
             }
             "test.delivery" -> Delivery.parse(e.data)?.let { d ->
                 deliveries.arrived(d)
-                show("New ${if (d.kind == "apk") "build" else "preview"} to test: ${d.title}", "Open Test", "test")
+                if (!testScreenVisible && d.target !in _buildsStarting.value) {
+                    show("New ${if (d.kind == "apk") "build" else "preview"} to test: ${d.title}", "Open Test", "test")
+                }
             }
             "review.card" -> if (Delivery.isForAndroid(e.data)) {
                 val id = e.data.text("id")
                 _reviewCards.update { list -> listOf(e.data) + list.filter { it.text("id") != id } }
-                show("Ready for review: ${e.data.string("title") ?: "a change"}", "Review", "test")
+                if (!testScreenVisible && isForReview(e.data)) show("Ready for review: ${e.data.string("title") ?: "a change"}", "Review", "test")
             }
             "session.changed" -> liveChat.onSessionChanged(e.data.text("id"))
             "voice.changed" -> VoiceConfig.parse(e.data).let { c ->
@@ -540,6 +606,10 @@ class MindmillApp : Application() {
                 voice.configChanged(c)
             }
             "skills.changed" -> forgetSkills()
+            "usage.changed" -> Usage.parse(e.data).let { u ->
+                _usage.value = u
+                if (!u.limited && _notice.value?.id == limitNotice) dismissNotice()
+            }
             else -> if (e.name.startsWith("voice.")) voice.onEvent(e.name, e.data)
         }
         _events.tryEmit(e)

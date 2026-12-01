@@ -196,7 +196,9 @@ private fun rememberSlashSkills(source: SlashSource?, wanted: Boolean): List<Ski
 /**
  * The one message box of every session and of a new one. Empty, its button starts live chat (talking, with the reply
  * read aloud); with text, it sends. While live chat runs here the button ends it. Typing `/` lists the skills of
- * [slash] above it, in the layout; picking one puts its command in the box.
+ * [slash] above it, in the layout; picking one puts its command in the box. While a usage limit is reached nothing
+ * can be sent: what is typed stays, and a line above the box says until when. [giveBack] is a message that wasn't
+ * sent, put back in the box (then [onGivenBack]).
  */
 @Composable
 fun Composer(
@@ -208,8 +210,17 @@ fun Composer(
     placeholder: String = "Message",
     draftKey: String = "",
     slash: SlashSource? = null,
+    giveBack: String? = null,
+    onGivenBack: () -> Unit = {},
 ) {
     var draft by rememberSaveable(draftKey, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
+    LaunchedEffect(giveBack) {
+        val back = giveBack ?: return@LaunchedEffect
+        val text = if (draft.text.isBlank()) back else back + "\n" + draft.text
+        draft = TextFieldValue(text, TextRange(text.length))
+        onGivenBack()
+    }
+    val lock = sendLock()
     val query = SlashSkills.query(draft.text)
     val skills = rememberSlashSkills(slash, wanted = query != null)
     val matches = remember(skills, query) { if (query == null) emptyList() else SlashSkills.matches(skills, query) }
@@ -220,7 +231,8 @@ fun Composer(
                 draft = TextFieldValue(text, TextRange(text.length))
             }
         }
-        ComposerRow(draft, { draft = it }, placeholder, onSend, liveHere, onLive, onEndLive)
+        lock?.let { LimitLine(it, Modifier.padding(top = 4.dp)) }
+        ComposerRow(draft, { draft = it }, placeholder, onSend, liveHere, onLive, onEndLive, locked = lock != null)
     }
 }
 
@@ -233,6 +245,7 @@ private fun ComposerRow(
     liveHere: Boolean,
     onLive: () -> Unit,
     onEndLive: () -> Unit,
+    locked: Boolean,
 ) {
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         OutlinedTextField(
@@ -241,7 +254,7 @@ private fun ComposerRow(
         )
         Box(Modifier.padding(start = 6.dp)) {
             when {
-                draft.text.isNotBlank() -> FilledIconButton(onClick = {
+                draft.text.isNotBlank() -> FilledIconButton(enabled = !locked, onClick = {
                     val text = draft.text.trim()
                     setDraft(TextFieldValue(""))
                     onSend(text)
@@ -252,7 +265,7 @@ private fun ComposerRow(
                         containerColor = MaterialTheme.colorScheme.error, contentColor = MaterialTheme.colorScheme.onError,
                     ),
                 ) { Icon(Icons.Default.Stop, contentDescription = "End live chat") }
-                else -> FilledTonalIconButton(onClick = onLive) { Icon(Icons.Default.GraphicEq, contentDescription = "Talk live") }
+                else -> FilledTonalIconButton(enabled = !locked, onClick = onLive) { Icon(Icons.Default.GraphicEq, contentDescription = "Talk live") }
             }
         }
     }
@@ -368,7 +381,8 @@ private fun LiveLine(text: String, action: String? = null, onAction: () -> Unit 
 /**
  * One session's chat: loads with `session.get`, follows `session.changed`, and sends with `session.send`. The steps
  * Claude takes fold into one row between messages; the last reply's options are buttons while the session waits;
- * a refused tool can be allowed here. [header] goes above the messages (inside the list, so it scrolls away).
+ * a refused tool can be allowed here. [header] goes above the messages (inside the list, so it scrolls away), with
+ * the session as the Mac last described it.
  */
 @Composable
 fun ChatPane(
@@ -377,7 +391,7 @@ fun ChatPane(
     modifier: Modifier = Modifier,
     placeholder: String = "Message",
     onTitle: (String) -> Unit = {},
-    header: @Composable ColumnScope.(userMessages: Int) -> Unit = {},
+    header: @Composable ColumnScope.(session: SessionInfo?) -> Unit = {},
 ) {
     val app = LocalApp.current
     val scope = rememberCoroutineScope()
@@ -388,6 +402,7 @@ fun ChatPane(
     var version by remember(id) { mutableIntStateOf(0) }
     var loaded by remember(id) { mutableStateOf(false) }
     var problem by remember(id) { mutableStateOf<String?>(null) }
+    var giveBack by remember(id) { mutableStateOf<String?>(null) }
     val lock = remember(id) { Mutex() }
     val listState = rememberLazyListState()
 
@@ -415,7 +430,8 @@ fun ChatPane(
             } catch (e: Exception) {
                 log.dropPending(text)
                 version++
-                app.done("Not sent: ${e.userMessage()}", error = true)
+                giveBack = text
+                app.notSent(e)
             }
         }
     }
@@ -427,6 +443,8 @@ fun ChatPane(
         }
     }
     val items = remember(version) { log.items }
+    val session = remember(version) { log.session?.let(SessionInfo::parse) }
+    val locked = sendLock() != null
     val rows = remember(version) { ChatRows.group(items) }
     val suggestions = remember(version) { log.suggestions }
     val active = remember(version) { ReplyParts.activeIndex(items, log.busy) }
@@ -451,15 +469,16 @@ fun ChatPane(
 
     Column(modifier.fillMaxSize()) {
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            item(key = "head") { Column(Modifier.fillMaxWidth()) { header(items.count { it.role == "user" }) } }
+            item(key = "head") { Column(Modifier.fillMaxWidth()) { header(session) } }
             if (!loaded) item(key = "loading") { SkeletonRows(3) }
             else if (items.isEmpty()) item(key = "empty") { ListEmptyState(emptyText) }
             items(rows, key = { it.key }) { row ->
                 when (row) {
                     is ChatRow.Steps -> StepsRow(row, running = log.busy && row == rows.last())
                     is ChatRow.Message -> when (row.item.role) {
-                        "assistant" -> AssistantMessage(row.item.text, if (row.index == active) ::send else null)
+                        "assistant" -> AssistantMessage(row.item.text, if (row.index == active && !locked) ::send else null)
                         "status" -> QuietLine(row.item.text)
+                        "limit" -> LimitLine(row.item.text)
                         else -> ChatBubble(row.item)
                     }
                 }
@@ -486,6 +505,8 @@ fun ChatPane(
             liveHere = liveHere,
             onLive = { startLive { app.startLive(id) } },
             onEndLive = { app.endLive() },
+            giveBack = giveBack,
+            onGivenBack = { giveBack = null },
         )
     }
 }

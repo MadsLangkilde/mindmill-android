@@ -27,6 +27,14 @@ object FactoryChoices {
     val match = listOf("bug" to "Bugs", "pbi" to "PBIs", "tag" to "Tagged", "title" to "Title has")
     val parallel = listOf(1, 2, 3, 4, 5, 6, 8, 10)
 
+    /** What an older Mac, without `options.delivery` or merging into main, can do with finished code. */
+    val delivery = listOf(
+        FactoryDelivery("pullRequest", "Open a pull request; you merge it", "Opens a pull request; you review and merge it.", openPRs = true),
+        FactoryDelivery("pullRequestCompleted", "Open a pull request and merge it once it's approved",
+            "Opens a pull request and completes it once it's approved.", openPRs = true, completePRs = true),
+        FactoryDelivery("branch", "Push the branch only; no pull request", "Pushes the branch and reports it ready; no pull request."),
+    )
+
     val checkpoints = listOf(
         FactoryCheckpointInfo("beforeStart", "Before starting a task", "It tells you how it understood the item and waits for your go-ahead."),
         FactoryCheckpointInfo("planReady", "When the plan is ready, before writing code", "You see the steps it will take and can adjust them."),
@@ -46,7 +54,22 @@ data class FactoryOption(
     val needsValue: Boolean = false,
     /** Rule keys that must be on for this to apply (a checkpoint's delivery settings). */
     val requires: List<String> = emptyList(),
+    /** Rule keys of which none may be on for this to apply. */
+    val unless: List<String> = emptyList(),
 )
+
+/** One way to deliver finished code (`options.delivery`): picking it sets the three rule keys as it has them. */
+data class FactoryDelivery(
+    val id: String,
+    val title: String,
+    val summary: String = "",
+    val openPRs: Boolean = false,
+    val completePRs: Boolean = false,
+    val mergeToMain: Boolean = false,
+) {
+    /** What the Mac makes of the three keys: completing needs pull requests, merging into main needs none. */
+    internal val effective get() = Triple(openPRs, openPRs && completePRs, !openPRs && mergeToMain)
+}
 
 /** The choices of `options`, falling back to what the phone knows when an older Mac leaves some out. */
 data class FactoryOptions(
@@ -59,13 +82,14 @@ data class FactoryOptions(
     val duration: List<FactoryOption>,
     val strategyMatch: List<FactoryOption>,
     val maxParallel: List<Int>,
+    val delivery: List<FactoryDelivery> = FactoryChoices.delivery,
 ) {
     companion object {
         private fun pairs(l: List<Pair<String, String>>) = l.map { FactoryOption(it.first, it.second) }
 
         private fun list(o: JsonObject?, key: String, idKey: String = "id"): List<FactoryOption> = o.objects(key).mapNotNull {
             val id = it.text(idKey) ?: return@mapNotNull null
-            FactoryOption(id, it.string("title") ?: id, it.string("detail").orEmpty(), it.bool("needsValue") == true, it.strings("requires"))
+            FactoryOption(id, it.string("title") ?: id, it.string("detail").orEmpty(), it.bool("needsValue") == true, it.strings("requires"), it.strings("unless"))
         }
 
         fun parse(o: JsonObject?): FactoryOptions = FactoryOptions(
@@ -80,6 +104,13 @@ data class FactoryOptions(
                 FactoryChoices.match.map { FactoryOption(it.first, it.second, needsValue = it.first == "tag" || it.first == "title") }
             },
             maxParallel = o.array("maxParallel").mapNotNull { (it as? JsonPrimitive)?.content?.toIntOrNull() }.ifEmpty { FactoryChoices.parallel },
+            delivery = o.objects("delivery").mapNotNull { d ->
+                val id = d.text("id") ?: return@mapNotNull null
+                FactoryDelivery(
+                    id, d.string("title") ?: id, d.string("summary").orEmpty(),
+                    d.bool("openPRs") == true, d.bool("completePRs") == true, d.bool("mergeToMain") == true,
+                )
+            }.ifEmpty { FactoryChoices.delivery },
         )
     }
 }
@@ -120,7 +151,7 @@ data class FactoryDraft(val id: String?, val name: String, val rules: JsonObject
     /** The Mac's defaults for a new factory's switches. */
     private val boolDefaults = mapOf(
         "assignedToMe" to true, "unassigned" to false, "pbis" to true, "bugs" to true,
-        "resumeStarted" to false, "openPRs" to true, "completePRs" to false,
+        "resumeStarted" to false, "openPRs" to true, "completePRs" to false, "mergeToMain" to false,
     )
     fun setBool(key: String, on: Boolean) = rule(key, JsonPrimitive(on))
 
@@ -137,6 +168,7 @@ data class FactoryDraft(val id: String?, val name: String, val rules: JsonObject
     val resumeStarted get() = bool("resumeStarted", false)
     val openPRs get() = bool("openPRs", true)
     val completePRs get() = bool("completePRs", false)
+    val mergeToMain get() = bool("mergeToMain", false)
     val sprint get() = choice("sprint", "current")
     val newWorkItems get() = choice("newWorkItems", "propose")
     val questions get() = choice("questions", "whenUnsure")
@@ -161,12 +193,31 @@ data class FactoryDraft(val id: String?, val name: String, val rules: JsonObject
         return rule("checkpoints", JsonArray(next.sorted().map(::JsonPrimitive)))
     }
 
-    fun checkpointFits(id: String, requires: List<String> = emptyList()): Boolean = when {
-        id == "newWorkItems" -> false
-        requires.isNotEmpty() -> requires.all { bool(it, boolDefaults[it] ?: false) }
-        id == "beforePR" -> openPRs
-        id == "beforeComplete" -> openPRs && completePRs
-        else -> true
+    /**
+     * The way of [options] that delivers as the rules say: the one with the same three keys, else the one that does
+     * the same (completing without pull requests does nothing, nor does merging into main with them).
+     */
+    fun delivery(options: List<FactoryDelivery>): FactoryDelivery? {
+        val now = FactoryDelivery("", "", openPRs = openPRs, completePRs = completePRs, mergeToMain = mergeToMain)
+        return options.firstOrNull { it.openPRs == openPRs && it.completePRs == completePRs && it.mergeToMain == mergeToMain }
+            ?: options.firstOrNull { it.effective == now.effective }
+    }
+
+    fun withDelivery(d: FactoryDelivery) = setBool("openPRs", d.openPRs).setBool("completePRs", d.completePRs).setBool("mergeToMain", d.mergeToMain)
+
+    /**
+     * Whether a checkpoint applies with the delivery settings as they are: all its [requires] keys on and none of its
+     * [unless] keys. A checkpoint from an older Mac that says neither falls back to what the phone knows of it.
+     */
+    fun checkpointFits(id: String, requires: List<String> = emptyList(), unless: List<String> = emptyList()): Boolean {
+        fun on(key: String) = bool(key, boolDefaults[key] ?: false)
+        return when {
+            id == "newWorkItems" -> false
+            requires.isNotEmpty() || unless.isNotEmpty() -> requires.all(::on) && unless.none(::on)
+            id == "beforePR" -> openPRs
+            id == "beforeComplete" -> openPRs && completePRs
+            else -> true
+        }
     }
 
     /**
@@ -175,7 +226,7 @@ data class FactoryDraft(val id: String?, val name: String, val rules: JsonObject
      */
     fun askableCheckpoints(fromMac: List<FactoryOption>): List<FactoryOption> {
         val all = fromMac.ifEmpty { FactoryChoices.checkpoints.map { FactoryOption(it.id, it.title, it.detail) } }
-        return all.filter { checkpointFits(it.id, it.requires) }
+        return all.filter { checkpointFits(it.id, it.requires, it.unless) }
     }
 
     /** Whether any moment to ask is on: "when unsure", a checkpoint that fits, or one of the user's own. */

@@ -1,22 +1,6 @@
 package dk.langkilde.mindmill.remote
 
-import dk.langkilde.mindmill.delivery.Delivery
 import kotlinx.serialization.json.JsonObject
-
-/** What the Test screen offers for one target. */
-sealed interface BuildChoice {
-    data object Build : BuildChoice
-    data object Building : BuildChoice
-    data class Blocked(val why: String) : BuildChoice
-
-    companion object {
-        /** [starting]: targets the phone just asked for, before the Mac lists their delivery as building. */
-        fun of(target: TestTarget, deliveries: List<Delivery>, starting: Set<String>): BuildChoice = when {
-            target.id in starting || deliveries.any { it.target == target.id && it.isBuilding } -> Building
-            else -> target.whyNot?.let(::Blocked) ?: Build
-        }
-    }
-}
 
 /** One target of `test.status`: what a Build session can deliver to test, and what stops it when it can't. */
 data class TestTarget(

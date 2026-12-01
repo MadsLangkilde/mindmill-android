@@ -1,12 +1,15 @@
 package dk.langkilde.mindmill.ui
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Intent
 import android.graphics.BitmapFactory
 import androidx.core.net.toUri
 import android.provider.Settings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
@@ -27,6 +30,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.LaptopMac
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -64,10 +70,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import dk.langkilde.mindmill.delivery.BuildLabel
+import dk.langkilde.mindmill.delivery.BuildProgress
 import dk.langkilde.mindmill.delivery.Delivery
 import dk.langkilde.mindmill.delivery.InstallStep
 import dk.langkilde.mindmill.delivery.PreviewWebViewClient
-import dk.langkilde.mindmill.remote.BuildChoice
 import dk.langkilde.mindmill.remote.BuildLog
 import dk.langkilde.mindmill.remote.BuildSource
 import dk.langkilde.mindmill.remote.ConnectionState
@@ -124,15 +132,22 @@ fun TestScreen(nav: Nav) {
     val (sources, retrySources) = rememberLoad(scopeId) { app.testSources(scopeId).also { app.buildFrom.reconcile(scopeId, it) } }
     var detecting by remember { mutableStateOf(false) }
     var rechecking by remember { mutableStateOf(false) }
+    val problems by app.buildProblems.collectAsState()
     val ui = rememberCoroutineScope()
+    LifecycleResumeEffect(Unit) {
+        app.testScreenVisible = true
+        onPauseOrDispose { app.testScreenVisible = false }
+    }
+    val here = deliveries.filter { it.scope == null || it.scope == scopeId }
+    val latest = buildable.associate { it.id to BuildProgress.latest(it.id, here) }
+    val shown = latest.values.mapNotNull { it?.id }.toSet()
+    val review = cards.filter { app.isForReview(it) && it.string("delivery") !in shown }
+    val earlier = here.filter { it.id !in shown }
+    fun fromLabel(d: Delivery) = d.session?.let { id -> sources.value?.find(id)?.let { "From ${it.label}" } ?: "From a session's version" }
     RefreshList(state.refreshing, retry) {
-        item {
-            LoadStatus(state, retry)
-            if (cards.isNotEmpty()) SectionTitle("Ready for review")
-        }
-        items(cards, key = { it.text("id").orEmpty() }) { c -> ReviewCard(c) }
+        item { LoadStatus(state, retry) }
         if (state.value != null) item {
-            SectionTitle("Send a new version to this phone")
+            SectionTitle("Build and install on this phone")
             if (checking) {
                 Text("Checking what $mac can build…", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(vertical = 4.dp))
                 LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -141,11 +156,14 @@ fun TestScreen(nav: Nav) {
                 buildable.isNotEmpty() -> {
                     BuildFromPicker(sources, picked, retrySources) { app.buildFrom.pick(scopeId, it) }
                     buildable.forEach { t ->
-                        BuildRow(t, BuildChoice.of(t, deliveries, starting), checking) {
-                            app.requestTestBuild(t, scopeId, TestSources.sessionToBuild(picked, sources.value))
-                        }
+                        val d = latest[t.id]
+                        TargetBuildCard(
+                            t, d, d?.let { steps[it.id] }, asking = t.id in starting, askFailed = problems[t.id],
+                            review = d?.let { cards.firstOrNull { c -> c.string("delivery") == it.id && app.isForReview(c) } },
+                            from = d?.let(::fromLabel), checking = checking, nav = nav,
+                        ) { app.requestTestBuild(t, scopeId, TestSources.sessionToBuild(picked, sources.value)) }
                     }
-                    if (!checking && buildable.any { BuildChoice.of(it, deliveries, starting) is BuildChoice.Blocked }) {
+                    if (!checking && buildable.any { it.whyNot != null }) {
                         OutlinedButton(enabled = !rechecking, onClick = {
                             rechecking = true
                             ui.launch {
@@ -159,7 +177,7 @@ fun TestScreen(nav: Nav) {
                 }
                 else -> {
                     Text(
-                        state.value?.string("note") ?: "Mindmill hasn't found anything to build in this project yet.",
+                        state.value.string("note") ?: "Mindmill hasn't found anything to build in this project yet.",
                         style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(vertical = 4.dp),
                     )
                     OutlinedButton(enabled = !detecting, onClick = {
@@ -173,23 +191,20 @@ fun TestScreen(nav: Nav) {
                 }
             }
         }
-        item {
-            SectionTitle("Builds and previews")
-            if (deliveries.isEmpty()) ListEmptyState("Nothing sent to this phone yet.")
+        if (review.isNotEmpty()) {
+            item { SectionTitle("Waiting for your review") }
+            items(review, key = { it.text("id").orEmpty() }) { c -> ReviewCard(c) }
         }
-        items(deliveries, key = { it.id }) { d ->
-            val from = d.session?.let { id -> sources.value?.find(id)?.let { "From ${it.label}" } ?: "From a session's version" }
-            DeliveryRow(d, steps[d.id], nav, from)
-        }
-        if (targets.isNotEmpty()) {
-            item { SectionTitle("Set-up (change it on the Mac)") }
-            items(targets) { t -> TargetCard(t) }
-        }
-        state.value?.obj("compatibility")?.let { c ->
-            val findings = c.objects("findings")
-            if (findings.isNotEmpty()) {
-                item { SectionTitle("Compatibility") }
-                items(findings) { f ->
+        val findings = state.value?.obj("compatibility")?.objects("findings").orEmpty()
+        if (earlier.isNotEmpty() || targets.isNotEmpty() || findings.isNotEmpty()) item {
+            Spacer(Modifier.size(12.dp))
+            if (earlier.isNotEmpty()) MoreOptions("Earlier builds (${earlier.size})") {
+                earlier.forEach { d -> EarlierBuildRow(d, steps[d.id], nav, fromLabel(d)) }
+            }
+            if (targets.isNotEmpty() || findings.isNotEmpty()) MoreOptions("Set-up on $mac") {
+                Text("Change it on $mac.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                targets.forEach { t -> TargetCard(t) }
+                findings.forEach { f ->
                     ListRow(f.string("title").orEmpty(),
                         subtitle = listOfNotNull(f.string("detail"), f.string("canStill")?.let { "Can still: $it" }, f.string("cannot")?.let { "Can't: $it" })
                             .joinToString("\n"))
@@ -277,70 +292,141 @@ private fun SourceItem(label: String, full: String?, selected: Boolean, onClick:
     )
 }
 
-/** One test target: build it now, or what's happening or missing. */
+/**
+ * One target, with its latest build from start to finish: built on the Mac, sent here, installed, each step ticked off
+ * or saying what went wrong, and the one thing to do next. A build a session or factory made is reviewed here too.
+ */
 @Composable
-private fun BuildRow(t: TestTarget, choice: BuildChoice, checking: Boolean, onBuild: () -> Unit) {
+private fun TargetBuildCard(
+    t: TestTarget, latest: Delivery?, step: InstallStep?, asking: Boolean, askFailed: String?, review: JsonObject?, from: String?,
+    checking: Boolean, nav: Nav, onBuild: () -> Unit,
+) {
     val app = LocalApp.current
-    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-        Text(t.title, style = MaterialTheme.typography.bodyLarge)
-        when (choice) {
-            BuildChoice.Build -> Button(onClick = onBuild, modifier = Modifier.padding(top = 4.dp)) { Text(t.buildLabel) }
-            BuildChoice.Building -> {
-                Text("Building on ${app.connection.pairedMacName ?: "the Mac"}…", style = MaterialTheme.typography.bodySmall)
-                LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
-            }
-            is BuildChoice.Blocked -> if (!checking) Text(
-                if (t.unavailable != null) choice.why else "${choice.why}. Finish its set-up on the Mac.",
-                style = MaterialTheme.typography.bodySmall,
+    val context = LocalContext.current
+    val mac = app.connection.pairedMacName ?: "the Mac"
+    val p = BuildProgress.of(t.kind, mac, latest, step, asking, askFailed)
+    val blocked = t.whyNot
+    val uninstalled = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        if (r.resultCode == Activity.RESULT_OK) latest?.let(app.deliveries::install)
+    }
+    fun uninstall(pkg: String) {
+        @Suppress("DEPRECATION")
+        val ask = Intent(Intent.ACTION_UNINSTALL_PACKAGE, "package:$pkg".toUri()).putExtra(Intent.EXTRA_RETURN_RESULT, true)
+        runCatching { uninstalled.launch(ask) }.onFailure {
+            runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$pkg".toUri())) }
+        }
+    }
+    SectionCard {
+        Text(t.title, style = MaterialTheme.typography.titleMedium)
+        Text(
+            listOfNotNull(p.headline.words, latest?.takeIf { !asking || it.isBuilding }?.label).joinToString(" · "),
+            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+        from?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp)) }
+        if (p.steps.isNotEmpty()) Column(Modifier.padding(top = 8.dp)) { p.steps.forEach { StepRow(it) } }
+        if (blocked != null && !checking && p.next == BuildProgress.Next.BUILD) {
+            Text(
+                if (t.unavailable != null) blocked else "$blocked. Finish its set-up on $mac.",
+                style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 8.dp),
             )
+        }
+        if (p.next == BuildProgress.Next.ALLOW_INSTALLS && latest != null) InstallPermissionGuide(latest)
+        val pkg = (step as? InstallStep.Failed)?.uninstall
+        if (p.next == BuildProgress.Next.UNINSTALL) {
+            Text("Android asks you before it uninstalls anything; then this build installs.", style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(top = 6.dp))
+        }
+        ChipFlow(Modifier.padding(top = 8.dp)) {
+            when (p.next) {
+                BuildProgress.Next.BUILD -> if (blocked == null) Button(onClick = onBuild) { Text(if (latest == null && askFailed == null) t.buildLabel else "Build again") }
+                BuildProgress.Next.INSTALL -> latest?.let { d ->
+                    Button(onClick = { app.deliveries.install(d) }) { Text(if (p.headline == BuildProgress.Headline.NOT_INSTALLED) "Try again" else "Install") }
+                }
+                BuildProgress.Next.UNINSTALL -> {
+                    if (pkg != null) Button(onClick = { uninstall(pkg) }) { Text("Uninstall the old copy") }
+                    latest?.let { d -> TextButton(onClick = { app.deliveries.install(d) }) { Text("Try again") } }
+                }
+                BuildProgress.Next.OPEN -> latest?.let { d -> OpenButtons(d, nav) }
+                BuildProgress.Next.WAIT, BuildProgress.Next.ALLOW_INSTALLS -> Unit
+            }
+            val buildAgain = p.next in setOf(BuildProgress.Next.INSTALL, BuildProgress.Next.UNINSTALL, BuildProgress.Next.OPEN, BuildProgress.Next.ALLOW_INSTALLS)
+            if (buildAgain && blocked == null) TextButton(onClick = onBuild) { Text("Build again") }
+            if (latest?.hasLog == true && !latest.isBuilding) TextButton(onClick = { nav.go(Screen.BuildLog(latest.id, latest.title)) }) { Text("Show log") }
+        }
+        review?.let { ReviewBody(it, build = latest) }
+    }
+}
+
+@Composable
+private fun StepRow(s: BuildProgress.Step) {
+    val cs = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.Top) {
+        Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+            when (s.state) {
+                BuildProgress.State.DONE -> Icon(Icons.Default.CheckCircle, contentDescription = "Done", tint = cs.primary)
+                BuildProgress.State.ACTIVE -> CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                BuildProgress.State.FAILED -> Icon(Icons.Default.ErrorOutline, contentDescription = "Didn't work", tint = cs.error)
+                BuildProgress.State.TODO -> Icon(Icons.Default.RadioButtonUnchecked, contentDescription = "Not yet", tint = cs.outline)
+            }
+        }
+        Column(Modifier.weight(1f).padding(start = 10.dp, top = 2.dp)) {
+            Text(s.title, style = MaterialTheme.typography.bodyLarge, color = if (s.state == BuildProgress.State.TODO) cs.onSurfaceVariant else cs.onSurface)
+            s.detail?.let {
+                Text(it, style = MaterialTheme.typography.bodyMedium, color = if (s.state == BuildProgress.State.FAILED) cs.error else cs.onSurfaceVariant)
+            }
+            if (s.bar) {
+                val done = s.progress
+                if (done != null) LinearProgressIndicator(progress = { done }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+                else LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 6.dp))
+            }
         }
     }
 }
 
 @Composable
-private fun DeliveryRow(d: Delivery, step: InstallStep?, nav: Nav, from: String?) {
-    val app = LocalApp.current
+private fun OpenButtons(d: Delivery, nav: Nav) {
     val context = LocalContext.current
+    when (d.kind) {
+        "preview" -> Button(onClick = { nav.go(Screen.Web(d.title, PreviewWebViewClient.url(d.id), preview = true)) }) { Text("Open preview") }
+        else -> d.url?.let { url ->
+            Button(onClick = { nav.go(Screen.Web(d.title, url, preview = false)) }) { Text("Open") }
+            TextButton(onClick = { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri())) } }) { Text("Open in browser") }
+        }
+    }
+}
+
+/** An older build: one line of what became of it, with its log and, for an APK, installing it after all. */
+@Composable
+private fun EarlierBuildRow(d: Delivery, step: InstallStep?, nav: Nav, from: String?) {
+    val app = LocalApp.current
+    val (words, status) = when {
+        step == InstallStep.Installed || (step == null && d.state == "installed") -> "Installed" to Status.DONE
+        step is InstallStep.Failed || (step == null && d.state == "sent" && d.message != null) -> "Not installed" to Status.FAILED
+        step is InstallStep.Downloading || step == InstallStep.Installing -> "Installing" to Status.RUNNING
+        d.isBuilding -> "Building" to Status.RUNNING
+        d.hasFailed -> "Build failed" to Status.FAILED
+        d.kind == "apk" -> "Built" to Status.IDLE
+        else -> "Ready to open" to Status.IDLE
+    }
     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         Text(d.title, style = MaterialTheme.typography.bodyLarge)
-        Text(listOfNotNull(
-            when (d.kind) { "apk" -> "Android build"; "preview" -> "Preview"; else -> "Link" },
-            d.target, d.size?.takeIf { it > 1024 * 1024 }?.let { "${it / 1024 / 1024} MB" }, from,
-        ).joinToString(" · "), style = MaterialTheme.typography.bodySmall)
-        if (d.isBuilding) {
-            Text("Building on ${app.connection.pairedMacName ?: "the Mac"}…", style = MaterialTheme.typography.bodySmall)
-            LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
-        } else if (d.hasFailed) {
-            NoticeBar(d.message ?: "This build failed.", error = true)
-        } else when (d.kind) {
-            "apk" -> when (step) {
-                InstallStep.NeedsPermission -> InstallPermissionGuide(d)
-                is InstallStep.Downloading -> {
-                    Text("Downloading…", style = MaterialTheme.typography.bodySmall)
-                    val of = step.of
-                    if (of != null && of > 0) LinearProgressIndicator(progress = { (step.bytes.toFloat() / of).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
-                    else LinearProgressIndicator(Modifier.fillMaxWidth())
-                }
-                InstallStep.Installing -> Text("Installing… confirm on the screen that opens.", style = MaterialTheme.typography.bodySmall)
-                InstallStep.Installed -> Text("Installed.", style = MaterialTheme.typography.bodySmall)
-                is InstallStep.Failed -> {
-                    NoticeBar(step.message, error = true)
-                    TextButton(onClick = { app.deliveries.install(d) }) { Text("Try again") }
-                }
-                null -> Button(onClick = { app.deliveries.install(d) }) { Text("Install") }
-            }
-            "preview" -> Button(onClick = { nav.go(Screen.Web(d.title, PreviewWebViewClient.url(d.id), preview = true)) }) { Text("Open preview") }
-            else -> d.url?.let { url ->
-                ChipFlow {
-                    Button(onClick = { nav.go(Screen.Web(d.title, url, preview = false)) }) { Text("Open") }
-                    TextButton(onClick = { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri())) } }) { Text("Open in browser") }
-                }
-            }
+        ChipFlow(Modifier.padding(top = 2.dp)) {
+            StatusChip(words, status)
+            d.label?.let { InfoChip(it) }
+            from?.let { InfoChip(it) }
         }
-        if (d.hasLog && !d.isBuilding) {
-            TextButton(onClick = { nav.go(Screen.BuildLog(d.id, d.title)) }) { Text("Show log") }
+        (step as? InstallStep.Failed)?.let { Text(it.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+        if (step == InstallStep.NeedsPermission) InstallPermissionGuide(d)
+        ChipFlow {
+            when {
+                d.canInstall && step !is InstallStep.Downloading && step != InstallStep.Installing ->
+                    TextButton(onClick = { app.deliveries.install(d) }) { Text(if (words == "Installed") "Install again" else "Install") }
+                !d.isBuilding && !d.hasFailed && d.kind != "apk" -> OpenButtons(d, nav)
+            }
+            if (d.hasLog && !d.isBuilding) TextButton(onClick = { nav.go(Screen.BuildLog(d.id, d.title)) }) { Text("Show log") }
         }
-        androidx.compose.material3.HorizontalDivider(Modifier.padding(top = 6.dp))
+        androidx.compose.material3.HorizontalDivider(Modifier.padding(top = 4.dp))
     }
 }
 
@@ -389,6 +475,18 @@ private fun TargetCard(t: JsonObject) {
 
 @Composable
 fun ReviewCard(card: JsonObject) {
+    Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        Column(Modifier.padding(12.dp)) { ReviewBody(card, build = null) }
+    }
+}
+
+/**
+ * A review card's verdict: what to do, what changed, its tests and pictures, and Approve, Ask for a change or Pause.
+ * [build]: it sits in that build's card, which already names the target and installs the build.
+ */
+@Composable
+private fun ReviewBody(card: JsonObject, build: Delivery?) {
+    val inBuild = build != null
     val app = LocalApp.current
     val scope = rememberCoroutineScope()
     val id = card.text("id").orEmpty()
@@ -404,7 +502,6 @@ fun ReviewCard(card: JsonObject) {
                 val r = app.call("review.respond", jsonOf("card" to id, "action" to action, "text" to text))
                 app.done(r.string("speech") ?: "Sent.")
                 if (action == "approve" || action == "change") app.dropReviewCard(id)
-                if (action == "install") card.obj("delivery")?.let(Delivery::parse)?.let(app.deliveries::arrived)
             } catch (e: Exception) {
                 app.done(e.userMessage(), error = true)
             } finally {
@@ -413,34 +510,46 @@ fun ReviewCard(card: JsonObject) {
         }
     }
 
-    Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-        Column(Modifier.padding(12.dp)) {
-            Text(card.string("title").orEmpty(), style = MaterialTheme.typography.titleMedium)
-            card.string("summary")?.let { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 4.dp)) }
-            val origin = listOfNotNull(card.text("workItem")?.let { "#$it" }, card.string("factory"), card.string("session")?.let { "session" })
-            if (origin.isNotEmpty()) Text(origin.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
-            card.obj("tests")?.let { t ->
-                val passed = t.int("passed") ?: 0
-                val failed = t.int("failed") ?: 0
-                TextButton(onClick = { showLines = !showLines }) {
-                    Text("Tests: $passed passed" + if (failed > 0) ", $failed failed" else "")
-                }
-                if (showLines) t.strings("lines").forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+    val actions = card.strings("actions").ifEmpty { listOf("approve", "pause", "change") }
+    if (build != null) {
+        androidx.compose.material3.HorizontalDivider(Modifier.padding(top = 10.dp, bottom = 6.dp))
+        Text(BuildLabel.reviewTitle(build.number), style = MaterialTheme.typography.titleSmall)
+    } else {
+        Text(card.string("title").orEmpty(), style = MaterialTheme.typography.titleMedium)
+    }
+    Text(
+        BuildLabel.reviewHint(build?.kind, actions, factory = card.string("factory") != null),
+        style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 2.dp),
+    )
+    val origin = listOfNotNull(card.text("workItem")?.let { "#$it" }, card.string("factory")?.let { "from the factory" }, card.string("session")?.let { "from its session" })
+    if (origin.isNotEmpty()) Text(origin.joinToString(" · ").replaceFirstChar { it.uppercase() }, style = MaterialTheme.typography.bodySmall)
+    card.string("summary")?.takeIf { it.isNotBlank() }?.let { summary ->
+        if (inBuild) MoreOptions("What changed") { Text(summary, style = MaterialTheme.typography.bodySmall) }
+        else Text(summary, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 4.dp))
+    }
+    card.obj("tests")?.let { t ->
+        val passed = t.int("passed") ?: 0
+        val failed = t.int("failed") ?: 0
+        if (passed + failed > 0) {
+            TextButton(onClick = { showLines = !showLines }) {
+                Text("Tests: $passed passed" + if (failed > 0) ", $failed failed" else "")
             }
-            card.objects("images").forEach { img -> ReviewImage(id, img) }
-            val actions = card.strings("actions").ifEmpty { listOf("approve", "pause", "change") }
-            ChipFlow(Modifier.padding(top = 8.dp)) {
-                if ("approve" in actions) Button(enabled = !busy, onClick = { respond("approve") }) { Text("Approve") }
-                if ("change" in actions) OutlinedButton(enabled = !busy, onClick = { changing = !changing }) { Text("Ask for a change") }
-                if ("install" in actions) OutlinedButton(enabled = !busy, onClick = { respond("install") }) { Text("Install") }
-                if ("pause" in actions) TextButton(enabled = !busy, onClick = { respond("pause") }) { Text("Pause") }
-            }
-            if (changing) {
-                OutlinedTextField(change, { change = it }, label = { Text("What should change?") }, minLines = 2, modifier = Modifier.fillMaxWidth())
-                Button(enabled = change.isNotBlank() && !busy, onClick = { respond("change", change.trim()); change = ""; changing = false }) {
-                    Text("Send")
-                }
-            }
+            if (showLines) t.strings("lines").forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+        }
+    }
+    card.objects("images").forEach { img -> ReviewImage(id, img) }
+    ChipFlow(Modifier.padding(top = 8.dp)) {
+        if ("approve" in actions) Button(enabled = !busy, onClick = { respond("approve") }) { Text("Approve") }
+        if ("change" in actions) OutlinedButton(enabled = !busy, onClick = { changing = !changing }) { Text("Ask for a change") }
+        if ("pause" in actions) TextButton(enabled = !busy, onClick = { respond("pause") }) { Text("Pause") }
+    }
+    if (!inBuild && "install" in actions) {
+        Text("Its build is under Earlier builds, to install.", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
+    }
+    if (changing) {
+        OutlinedTextField(change, { change = it }, label = { Text("What should change?") }, minLines = 2, modifier = Modifier.fillMaxWidth())
+        Button(enabled = change.isNotBlank() && !busy, onClick = { respond("change", change.trim()); change = ""; changing = false }) {
+            Text("Send")
         }
     }
 }

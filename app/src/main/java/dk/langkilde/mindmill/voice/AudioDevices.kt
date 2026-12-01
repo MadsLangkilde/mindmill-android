@@ -318,7 +318,12 @@ class AndroidKeylessDevice(
     override fun stopBargeInWatch() = bargeIn.stop()
 }
 
-/** The API engine's audio: 40 ms frames of 16 kHz PCM from the microphone, 24 kHz PCM from the Mac to the speaker. */
+/**
+ * The API engine's audio: 40 ms frames of 16 kHz PCM from the microphone, 24 kHz PCM from the Mac to the speaker.
+ * While it streams, the phone is in communication mode with voice-call playback, the path the platform's echo
+ * canceller works on, on the speaker unless a headset or car has the call; [gate] keeps the reply's leftover echo
+ * and small noises from reaching the API.
+ */
 class AndroidApiAudio(private val context: Context) : ApiAudio {
     @Volatile private var streaming = false
     private var micThread: Thread? = null
@@ -326,10 +331,14 @@ class AndroidApiAudio(private val context: Context) : ApiAudio {
     private var track: AudioTrack? = null
     private var playThread: Thread? = null
     @Volatile private var playing = false
+    private val gate = PlaybackGate()
+    private val call = CallAudio(context)
 
     override fun startStreaming(onFrame: (ByteArray) -> Unit) {
         if (streaming) return
         streaming = true
+        gate.reset()
+        call.enter()
         micThread = Thread({
             val frame = 640
             val rec = openMic(context, 16_000, frame) ?: run { streaming = false; return@Thread }
@@ -345,9 +354,11 @@ class AndroidApiAudio(private val context: Context) : ApiAudio {
                         filled += n
                     }
                     if (filled == 0) continue
-                    val bytes = ByteBuffer.allocate(filled * 2).order(ByteOrder.LITTLE_ENDIAN)
-                    for (i in 0 until filled) bytes.putShort(shorts[i])
-                    onFrame(bytes.array())
+                    for (out in gate.process(shorts, filled)) {
+                        val bytes = ByteBuffer.allocate(out.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+                        for (v in out) bytes.putShort(v)
+                        onFrame(bytes.array())
+                    }
                 }
             } catch (_: Exception) {
             } finally {
@@ -364,15 +375,19 @@ class AndroidApiAudio(private val context: Context) : ApiAudio {
         micThread?.join(300)
         micThread = null
         stopPlayer()
+        gate.reset()
+        call.leave()
     }
 
     override fun play(pcm24k: ByteArray) {
         if (track == null) startPlayer()
+        gate.played(pcm24k.size)
         queue.offer(pcm24k)
     }
 
     override fun clear() {
         queue.clear()
+        gate.cleared()
         track?.let { t -> runCatching { t.pause(); t.flush(); t.play() } }
     }
 
@@ -382,7 +397,7 @@ class AndroidApiAudio(private val context: Context) : ApiAudio {
         val min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val t = AudioTrack.Builder()
             .setAudioAttributes(
-                AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT)
+                AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build(),
             )
             .setAudioFormat(
@@ -410,5 +425,47 @@ class AndroidApiAudio(private val context: Context) : ApiAudio {
         queue.clear()
         track?.let { runCatching { it.stop() }; it.release() }
         track = null
+    }
+}
+
+/**
+ * Communication mode for the API engine, and the speaker as its output when nothing else has the call: in that
+ * mode the phone would otherwise play through the earpiece. A headset or car that [AudioRouting] chose stays.
+ */
+private class CallAudio(context: Context) {
+    private val am = context.getSystemService(AudioManager::class.java)
+    private var previousMode: Int? = null
+    private var speakerSet = false
+    private var speakerphoneWas: Boolean? = null
+
+    fun enter() {
+        if (previousMode != null) return
+        previousMode = am.mode
+        runCatching { am.mode = AudioManager.MODE_IN_COMMUNICATION }
+        if (Build.VERSION.SDK_INT >= 31) {
+            val current = am.communicationDevice
+            if (current == null || current.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+                am.availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }?.let { speaker ->
+                    speakerSet = runCatching { am.setCommunicationDevice(speaker) }.getOrDefault(false)
+                }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            if (!am.isBluetoothScoOn && !am.isWiredHeadsetOn) {
+                speakerphoneWas = am.isSpeakerphoneOn
+                am.isSpeakerphoneOn = true
+            }
+        }
+    }
+
+    fun leave() {
+        val mode = previousMode ?: return
+        previousMode = null
+        if (speakerSet && Build.VERSION.SDK_INT >= 31) runCatching { am.clearCommunicationDevice() }
+        speakerSet = false
+        @Suppress("DEPRECATION")
+        speakerphoneWas?.let { was -> runCatching { am.isSpeakerphoneOn = was } }
+        speakerphoneWas = null
+        runCatching { am.mode = mode }
     }
 }

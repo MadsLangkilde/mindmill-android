@@ -27,7 +27,7 @@ import androidx.compose.ui.unit.sp
 /**
  * Mindmill's palette, built around the app icon: a navy windmill on a warm cream tile. Light is cream paper with deep
  * navy; dark is a navy night with soft periwinkle. Coral is only a small accent for what needs you; teal marks what
- * runs, green what's done.
+ * runs, green what's done, amber what is held up but not by you (a usage limit, code not in main yet).
  */
 object Brand {
     val Navy = Color(0xFF1F3A6E)
@@ -94,6 +94,8 @@ data class MindmillExtras(
     val done: StatusColors,
     val failed: StatusColors,
     val idle: StatusColors,
+    /** Amber: held up, but not by you. A usage limit, or code that isn't in main yet. */
+    val waiting: StatusColors,
     /** The Ask Mindmill card, a navy gradient; white text on it reads at 7:1 or better from end to end. */
     val brand: Brush,
     val onBrand: Color,
@@ -105,6 +107,7 @@ internal val LightExtras = MindmillExtras(
     done = StatusColors(Color(0xFFD3EDBE), Color(0xFF163A05), Color(0xFF4C8A2B)),
     failed = StatusColors(Color(0xFFFFDAD6), Color(0xFF410002), Color(0xFFBA1A1A)),
     idle = StatusColors(Color(0xFFEFE3D8), Color(0xFF3D4050), Color(0xFF8C8E9A)),
+    waiting = StatusColors(Color(0xFFFFE8C2), Color(0xFF4A2800), Color(0xFFA86200)),
     brand = Brush.linearGradient(listOf(Color(0xFF152A55), Color(0xFF2B4C8C))),
     onBrand = Color.White,
 )
@@ -115,6 +118,7 @@ internal val DarkExtras = MindmillExtras(
     done = StatusColors(Color(0xFF29481A), Color(0xFFD3EDBE), Color(0xFF9BD57A)),
     failed = StatusColors(Color(0xFF93000A), Color(0xFFFFDAD6), Color(0xFFFFB4AB)),
     idle = StatusColors(Color(0xFF2A2F3B), Color(0xFFE1E2EC), Color(0xFF8E909C)),
+    waiting = StatusColors(Color(0xFF5A3A00), Color(0xFFFFDDB0), Color(0xFFFFB74D)),
     brand = Brush.linearGradient(listOf(Color(0xFF1B3263), Color(0xFF2F5196))),
     onBrand = Color.White,
 )

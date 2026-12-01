@@ -30,6 +30,26 @@ class SessionGroupsTest {
         assertEquals(null, old.kind)
     }
 
+    @Test fun aSessionSaysWhenALimitStoppedItAndWhereItsCodeIs() {
+        val zone = java.time.ZoneId.of("Europe/Copenhagen")
+        val now = java.time.LocalDateTime.parse("2026-12-01T12:00:00").atZone(zone).toInstant()
+        val resumes = java.time.LocalDateTime.parse("2026-12-01T14:32:00").atZone(zone).toInstant().epochSecond
+        val p = SessionInfo.parse(parseJsonObject(
+            """{"id":"b","title":"Fix login","space":"build","limitStopped":true,"resumesAt":$resumes,
+               "landing":{"state":"main","title":"In main","detail":"Merged into main.","main":"main","inMain":true}}""",
+        )!!)
+        assertTrue(p.limitStopped)
+        assertEquals("Limit · carries on 14:32", p.limitText(now, zone))
+        val landing = p.landing!!
+        assertEquals("In main", landing.title)
+        assertTrue(landing.inMain)
+        assertEquals("Merged into main.", landing.detail)
+        val plain = SessionInfo.parse(parseJsonObject("""{"id":"c","title":"T","space":"build"}""")!!)
+        assertEquals(null, plain.limitText(now, zone))
+        assertEquals(null, plain.landing)
+        assertEquals("Limit · carries on by itself", plain.copy(limitStopped = true).limitText(now, zone))
+    }
+
     @Test fun planGroupsByKindInTheMacsOrderWithArchivedApart() {
         val list = listOf(
             s("q1", kind = "questions", updated = 5.0),

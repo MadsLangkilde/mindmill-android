@@ -234,6 +234,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.MainColumn(
     TopBar(navigator, openDrawer)
     Column(Modifier.padding(horizontal = 16.dp)) {
         ConnectionBanner(conn)
+        LimitBanner()
         AppNotice(nav)
     }
     MindmillNavDisplay(navigator, twoPane, Modifier.weight(1f).fillMaxWidth()) { n, s -> ScreenContent(n, s) }
@@ -463,6 +464,8 @@ fun Screen.title(): String = when (this) {
     Screen.MacMeeting -> "Meeting on the Mac"
     Screen.Factories -> "Factories"
     is Screen.FactoryEditor -> if (id == null) "New factory" else if (duplicate) "Duplicate factory" else "Edit factory"
+    is Screen.FactoryBoard -> name
+    is Screen.FactoryItem -> "#$workItem"
     Screen.Test -> "Test"
     Screen.Connection -> "Connection"
     Screen.PairMac -> "Pair another Mac"
@@ -505,7 +508,7 @@ fun Screen.pickHint(): String = when (this) {
     Screen.Backlog -> "Choose a work item to see it here."
     Screen.Meetings -> "Choose a meeting to see its notes here."
     Screen.PullRequests -> "Choose a pull request to see it here."
-    Screen.Factories -> "Choose a factory to edit it here."
+    Screen.Factories -> "Choose a factory to see its board here."
     Screen.Projects -> "Choose a project to edit it here."
     Screen.MyWork -> "What you open shows here."
     else -> "Choose one to see it here."
@@ -723,6 +726,8 @@ private fun ScreenContent(nav: Nav, screen: Screen) {
         Screen.MacMeeting -> MacMeetingScreen(nav)
         Screen.Factories -> FactoriesScreen(nav)
         is Screen.FactoryEditor -> FactoryEditorScreen(nav, s.id, s.duplicate)
+        is Screen.FactoryBoard -> FactoryBoardScreen(nav, s.id)
+        is Screen.FactoryItem -> FactoryItemScreen(nav, s.factory, s.workItem)
         Screen.Test -> TestScreen(nav)
         Screen.Connection -> ConnectionScreen(nav)
         Screen.PairMac -> PairingScreen(reason = null, embedded = true, onPaired = { nav.back() })

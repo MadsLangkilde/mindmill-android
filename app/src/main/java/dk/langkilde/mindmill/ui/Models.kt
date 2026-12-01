@@ -1,5 +1,7 @@
 package dk.langkilde.mindmill.ui
 
+import dk.langkilde.mindmill.remote.FactoryBoard
+import dk.langkilde.mindmill.remote.TimeText
 import dk.langkilde.mindmill.remote.bool
 import dk.langkilde.mindmill.remote.double
 import dk.langkilde.mindmill.remote.int
@@ -10,6 +12,8 @@ import dk.langkilde.mindmill.remote.strings
 import dk.langkilde.mindmill.remote.text
 import kotlinx.serialization.json.JsonObject
 import java.text.DateFormat
+import java.time.Instant
+import java.time.ZoneId
 import java.util.Date
 
 data class EntrySummary(
@@ -93,7 +97,25 @@ data class SessionInfo(
     /** A conversation that lives in its own place on the Mac (a meeting's chat, a goal's coach, Ask): where. */
     val linkScreen: String? = null,
     val linkId: String? = null,
+    /** Why it needs the user, in a line, when the Mac says. */
+    val waitsFor: String? = null,
+    /** The software factory that started it, and the work item. */
+    val factoryId: String? = null,
+    val factoryName: String? = null,
+    val factoryItem: Int? = null,
+    /** A usage limit stopped it; it carries on by itself at [resumesAt] (seconds since 1970). */
+    val limitStopped: Boolean = false,
+    val resumesAt: Double? = null,
+    /** Where a Build session's code is, once the Mac looked: in main, a pull request, only a branch. */
+    val landing: FactoryBoard.Landing? = null,
 ) {
+    /** "Limit · carries on 14:32", for a session a usage limit stopped. */
+    fun limitText(now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()): String? =
+        if (!limitStopped) null else "Limit · carries on " + (resumesAt?.let { TimeText.at(it, now, zone) } ?: "by itself")
+
+    /** "Pixel Elements backlog · #7": where a factory session comes from. */
+    val factoryText: String? get() = factoryName?.let { n -> n + (factoryItem?.let { " · #$it" } ?: "") }
+
     val needsYou: Boolean get() = !archived && (needsYouFlag ?: (state == "waiting" || state == "blocked"))
 
     val isLink: Boolean get() = linkScreen != null || id.startsWith("link:")
@@ -113,6 +135,13 @@ data class SessionInfo(
             needsYouFlag = o.bool("needsYou"),
             linkScreen = o.obj("link")?.string("screen"),
             linkId = o.obj("link")?.text("id"),
+            waitsFor = o.string("waitsFor")?.takeIf { it.isNotBlank() },
+            factoryId = o.obj("factory")?.text("id"),
+            factoryName = o.obj("factory")?.string("name"),
+            factoryItem = o.obj("factory")?.int("workItem"),
+            limitStopped = o.bool("limitStopped") == true,
+            resumesAt = o.double("resumesAt"),
+            landing = o.obj("landing")?.let(FactoryBoard.Landing::parse)?.takeIf { it.title.isNotBlank() },
         )
     }
 }
@@ -125,6 +154,10 @@ data class Factory(
     val maxParallel: Int,
     val tasks: List<FactoryTask>,
     val questions: List<FactoryQuestion>,
+    /** How many items are in each lane of its board (working, needsYou, review, done). */
+    val lanes: Map<String, Int> = emptyMap(),
+    /** What's in the default branch, once its board has been looked at. */
+    val mainText: String? = null,
 ) {
     data class FactoryTask(val workItem: Int?, val title: String, val session: String?, val milestone: String?)
     data class FactoryQuestion(val id: String, val text: String, val options: List<String>, val workItem: Int?)
@@ -139,6 +172,8 @@ data class Factory(
             questions = o.objects("questions").map {
                 FactoryQuestion(it.text("id").orEmpty(), it.string("text").orEmpty(), it.strings("options"), it.int("workItem"))
             },
+            lanes = o.obj("lanes")?.keys?.associateWith { k -> o.obj("lanes").int(k) ?: 0 }.orEmpty(),
+            mainText = o.string("mainText")?.takeIf { it.isNotBlank() },
         )
     }
 }

@@ -230,17 +230,14 @@ fun FactoriesScreen(nav: Nav) {
 @Composable
 private fun FactoryCard(f: Factory, nav: Nav, run: (String, JsonObject) -> Unit, onDelete: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
-    Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+    val open = { nav.go(Screen.FactoryBoard(f.id, f.name)) }
+    Card(onClick = open, modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         Column(Modifier.padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(f.name, style = MaterialTheme.typography.titleMedium)
                     Text(
-                        listOfNotNull(
-                            factoryStatusTitle(f.status),
-                            f.progress?.let { "${(it * 100).toInt()}% done" },
-                            "${f.maxParallel} at a time",
-                        ).joinToString(" · "),
+                        listOfNotNull(factoryStatusTitle(f.status), "${f.maxParallel} at a time").joinToString(" · "),
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
@@ -258,8 +255,19 @@ private fun FactoryCard(f: Factory, nav: Nav, run: (String, JsonObject) -> Unit,
                 }
             }
             Column(Modifier.padding(end = 10.dp)) {
-                f.progress?.let {
-                    LinearProgressIndicator(progress = { it.toFloat().coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
+                val counts = listOf("working" to "working", "needsYou" to "need you", "review" to "in review", "done" to "done")
+                    .mapNotNull { (k, label) -> f.lanes[k]?.takeIf { it > 0 }?.let { n -> if (k == "needsYou" && n == 1) "1 needs you" else "$n $label" } }
+                ChipFlow(Modifier.padding(top = 6.dp)) {
+                    if ((f.lanes["needsYou"] ?: 0) > 0 || f.questions.isNotEmpty()) {
+                        val n = maxOf(f.lanes["needsYou"] ?: 0, f.questions.size)
+                        StatusChip(if (n == 1) "1 needs you" else "$n need you", Status.NEEDS_YOU)
+                    }
+                    counts.filterNot { it.contains("need") }.forEach { InfoChip(it) }
+                    if (counts.isEmpty() && f.tasks.isNotEmpty()) InfoChip("${f.tasks.size} working")
+                }
+                f.mainText?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3,
+                        modifier = Modifier.padding(top = 6.dp))
                 }
                 val key = jsonOf("factory" to f.id)
                 ChipFlow(Modifier.padding(top = 4.dp)) {
@@ -275,37 +283,9 @@ private fun FactoryCard(f: Factory, nav: Nav, run: (String, JsonObject) -> Unit,
                         "windingDown" -> Text("Finishing the steps it's on.", style = MaterialTheme.typography.bodySmall)
                         else -> Button(onClick = { run("factory.start", key) }) { Text("Start") }
                     }
-                    TextButton(onClick = { nav.go(Screen.FactoryEditor(f.id)) }) { Text("Edit") }
+                    TextButton(onClick = open) { Text("Open the board") }
                 }
-                if (f.tasks.isNotEmpty()) {
-                    SectionTitle("Working on")
-                    f.tasks.forEach { t ->
-                        ListRow(
-                            (t.workItem?.let { "#$it " } ?: "") + t.title,
-                            subtitle = t.milestone,
-                            onClick = t.session?.let { s -> { nav.go(Screen.SessionChat(s, t.title)) } },
-                        )
-                    }
-                }
-                f.questions.forEach { q -> FactoryQuestionView(q, run) }
             }
         }
     }
-}
-
-@Composable
-private fun FactoryQuestionView(q: Factory.FactoryQuestion, run: (String, JsonObject) -> Unit) {
-    var answer by rememberSaveable(q.id) { mutableStateOf("") }
-    SectionTitle("Question" + (q.workItem?.let { " on #$it" } ?: ""))
-    Text(q.text, style = MaterialTheme.typography.bodyMedium)
-    if (q.options.isNotEmpty()) {
-        ChipFlow(Modifier.padding(top = 4.dp)) {
-            q.options.forEach { o -> Choice(o, false) { run("factory.answer", jsonOf("question" to q.id, "answer" to o)) } }
-        }
-    }
-    OutlinedTextField(answer, { answer = it }, label = { Text("Your answer") }, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
-    TextButton(
-        onClick = { run("factory.answer", jsonOf("question" to q.id, "answer" to answer.trim())); answer = "" },
-        enabled = answer.isNotBlank(),
-    ) { Text("Answer") }
 }

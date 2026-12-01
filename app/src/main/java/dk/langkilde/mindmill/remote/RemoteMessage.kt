@@ -42,6 +42,8 @@ object ErrorCodes {
     const val FAILED = "failed"
     const val TIMEOUT = "timeout"
     const val OFFLINE = "offline"
+    /** A usage limit is reached: `session.send` sends nothing until it resets. */
+    const val LIMITED = "limited"
 }
 
 class RemoteException(val code: String, message: String) : Exception(message) {
@@ -54,6 +56,7 @@ class RemoteException(val code: String, message: String) : Exception(message) {
     val isMissingOnMac get() = isUnknownMethod || isUnavailable
     val isUnauthorized get() = code == ErrorCodes.UNAUTHORIZED
     val isOffline get() = code == ErrorCodes.OFFLINE || code == ErrorCodes.TIMEOUT
+    val isLimited get() = code == ErrorCodes.LIMITED
 }
 
 /** A sentence for the user about what went wrong. */

@@ -25,6 +25,9 @@ class ChatLog {
         private set
     var space: String = ""
         private set
+    /** The session as `sessions.list` lists it, from the last answer. */
+    var session: JsonObject? = null
+        private set
     /** What Claude was refused in its last turn (`state` blocked), when the Mac says. */
     var denials: List<String> = emptyList()
         private set
@@ -42,6 +45,7 @@ class ChatLog {
     fun apply(result: JsonObject, askedSince: Int): Boolean {
         val total = result.int("count")
         result.obj("session")?.let { s ->
+            session = s
             busy = s.bool("busy") == true
             s.string("title")?.let { title = it }
             state = s.string("state").orEmpty()
@@ -78,6 +82,7 @@ class ChatLog {
         title = null
         scope = null
         space = ""
+        session = null
         denials = emptyList()
         suggestions = emptyList()
     }

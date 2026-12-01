@@ -235,13 +235,21 @@ private fun rememberSessions(): Pair<Loaded<List<SessionInfo>>, () -> Unit> {
 private fun SessionLine(s: SessionInfo, status: Status, nav: Nav) {
     ListRow(
         s.title,
-        subtitle = listOf(s.space.replaceFirstChar { it.uppercase() }, s.updatedText).filter { it.isNotBlank() }.joinToString(" · "),
+        subtitle = listOf(s.factoryText?.let { "Factory: $it" } ?: s.space.replaceFirstChar { it.uppercase() }, s.updatedText)
+            .filter { it.isNotBlank() }.joinToString(" · "),
         onClick = { nav.go(Screen.SessionChat(s.id, s.title)) },
         leading = {
             val c = statusColors(status)
             IconBadge(Icons.AutoMirrored.Filled.Chat, c.container, c.content, size = 36.dp)
         },
-        below = { StatusChip(if (status == Status.RUNNING) "Working" else SessionGroups.stateTitle(s.state), status) },
+        below = {
+            Column {
+                StatusChip(if (status == Status.RUNNING) "Working" else SessionGroups.stateTitle(s.state), status)
+                if (status == Status.NEEDS_YOU) s.waitsFor?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 2, modifier = Modifier.padding(top = 4.dp))
+                }
+            }
+        },
     )
 }
 

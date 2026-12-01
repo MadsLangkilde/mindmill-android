@@ -208,6 +208,7 @@ private fun SessionRowView(s: SessionInfo, indent: Int, nav: Nav, onOpen: () -> 
                             Text(s.title, style = MaterialTheme.typography.bodyLarge)
                             val subtitle = listOf(
                                 if (s.needsYou || s.state in setOf("working", "idle")) "" else SessionGroups.stateTitle(s.state).takeIf { s.state.isNotBlank() }.orEmpty(),
+                                s.factoryText?.let { "Factory: $it" }.orEmpty(),
                                 SessionGroups.originTitle(s.origin).orEmpty(),
                                 s.updatedText,
                                 if (s.count > 0) "${s.count} messages" else "",
@@ -215,7 +216,11 @@ private fun SessionRowView(s: SessionInfo, indent: Int, nav: Nav, onOpen: () -> 
                             if (subtitle.isNotBlank()) {
                                 Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            if (s.needsYou) Box(Modifier.padding(top = 4.dp)) { NeedsYouChip(SessionGroups.stateTitle(s.state)) }
+                            if (s.needsYou) {
+                                Box(Modifier.padding(top = 4.dp)) { NeedsYouChip(SessionGroups.stateTitle(s.state)) }
+                                s.waitsFor?.let { Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 2, modifier = Modifier.padding(top = 4.dp)) }
+                            }
+                            SessionChips(s, Modifier.padding(top = 4.dp))
                         }
                         if (s.busy || s.state == "working") {
                             StatusChip("Working", Status.RUNNING, Modifier.padding(start = 8.dp))
@@ -236,12 +241,31 @@ private fun SessionRowView(s: SessionInfo, indent: Int, nav: Nav, onOpen: () -> 
     }
 }
 
+/** A usage limit that stopped the session, and where a Build session's code is; nothing when neither applies. */
+@Composable
+private fun SessionChips(s: SessionInfo, modifier: Modifier = Modifier) {
+    val limit = s.limitText()
+    val landing = s.landing.takeIf { s.space == "build" }
+    if (limit == null && landing == null) return
+    ChipFlow(modifier) {
+        limit?.let { StatusChip(it, Status.WAITING) }
+        landing?.let { LandingChip(it) }
+    }
+}
+
 @Composable
 fun SessionChatScreen(nav: Nav, id: String, title: String) {
     var sessionTitle by remember(id) { mutableStateOf(title) }
-    ChatPane(id, emptyText = "No messages yet.", onTitle = { sessionTitle = it }) { _ ->
+    ChatPane(id, emptyText = "No messages yet.", onTitle = { sessionTitle = it }) { s ->
         Column {
             Text(sessionTitle, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(vertical = 4.dp))
+            if (s != null) {
+                SessionChips(s, Modifier.padding(bottom = 4.dp))
+                s.landing?.takeIf { s.space == "build" }?.detail?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 4.dp))
+                }
+            }
         }
     }
 }

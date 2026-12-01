@@ -125,6 +125,63 @@ class FactoryConfigTest {
         assertTrue("beforePR" in known && "beforeComplete" !in known && "missingKnowledge" in known)
     }
 
+    @Test fun aCheckpointAppliesByWhatItRequiresAndWhatRulesItOut() {
+        val fromMac = FactoryOptions.parse(
+            parseJsonObject(
+                """{"checkpoints": [{"id": "planReady", "title": "Plan ready", "requires": []},
+                   {"id": "beforePR", "title": "Before the PR", "requires": ["openPRs"]},
+                   {"id": "beforeMerge", "title": "Before merging into main", "requires": ["mergeToMain"], "unless": ["openPRs"]},
+                   {"id": "afterRelease", "title": "Something new", "unless": ["mergeToMain"]}]}""",
+            ),
+        ).checkpoints
+        assertEquals(listOf("openPRs"), fromMac.first { it.id == "beforeMerge" }.unless)
+        val d = FactoryConfig.parse(answer).draft
+        assertEquals(listOf("planReady", "beforePR", "afterRelease"), d.askableCheckpoints(fromMac).map { it.id })
+        val toMain = d.setBool("openPRs", false).setBool("mergeToMain", true)
+        assertEquals(listOf("planReady", "beforeMerge"), toMain.askableCheckpoints(fromMac).map { it.id })
+        assertFalse("merging into main with pull requests on", d.setBool("mergeToMain", true).checkpointFits("beforeMerge", listOf("mergeToMain"), listOf("openPRs")))
+        assertTrue("an older Mac's checkpoint falls back to what the phone knows", d.checkpointFits("beforePR"))
+        assertFalse(d.setBool("openPRs", false).checkpointFits("beforePR"))
+    }
+
+    @Test fun deliveryIsOneChoiceThatSetsTheThreeKeys() {
+        val options = FactoryOptions.parse(
+            parseJsonObject(
+                """{"delivery": [
+                   {"id": "pullRequest", "title": "PR", "summary": "You merge", "openPRs": true, "completePRs": false, "mergeToMain": false},
+                   {"id": "pullRequestCompleted", "title": "PR, completed", "openPRs": true, "completePRs": true, "mergeToMain": false},
+                   {"id": "mergeToMain", "title": "Merge into main", "openPRs": false, "completePRs": false, "mergeToMain": true},
+                   {"id": "branch", "title": "Branch only", "openPRs": false, "completePRs": false, "mergeToMain": false}]}""",
+            ),
+        ).delivery
+        assertEquals(listOf("pullRequest", "pullRequestCompleted", "mergeToMain", "branch"), options.map { it.id })
+        assertEquals("You merge", options.first().summary)
+
+        val d = FactoryConfig.parse(answer).draft
+        assertFalse(d.mergeToMain)
+        assertEquals("pullRequest", d.delivery(options)?.id)
+        val toMain = d.withDelivery(options.first { it.id == "mergeToMain" })
+        assertEquals(JsonPrimitive(false), toMain.rules["openPRs"])
+        assertEquals(JsonPrimitive(false), toMain.rules["completePRs"])
+        assertEquals(JsonPrimitive(true), toMain.rules["mergeToMain"])
+        assertEquals("mergeToMain", toMain.delivery(options)?.id)
+        assertEquals(parseJsonObject("""{"x": 1}"""), toMain.rules["futureRule"])
+        assertEquals("pullRequestCompleted", toMain.withDelivery(options[1]).delivery(options)?.id)
+
+        val stale = d.setBool("openPRs", false).setBool("completePRs", true)
+        assertEquals("completing does nothing without pull requests", "branch", stale.delivery(options)?.id)
+        assertEquals("merging into main does nothing with them", "pullRequest", d.setBool("mergeToMain", true).delivery(options)?.id)
+    }
+
+    @Test fun anOlderMacWithoutDeliveryChoicesGetsTheThreeItKnows() {
+        val options = FactoryConfig.parse(answer).options.delivery
+        assertEquals(listOf("pullRequest", "pullRequestCompleted", "branch"), options.map { it.id })
+        assertTrue(options.none { it.mergeToMain })
+        val d = FactoryConfig.parse(answer).draft
+        assertEquals("pullRequest", d.delivery(options)?.id)
+        assertEquals("branch", d.withDelivery(options.last()).delivery(options)?.id)
+    }
+
     @Test fun localProblems() {
         val d = FactoryConfig.parse(answer).draft
             .setBool("pbis", false)

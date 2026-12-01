@@ -31,7 +31,8 @@ class ThemeContrastTest {
     @Test
     fun statusChipsAndTheAskCardRead() {
         listOf("light" to LightExtras, "dark" to DarkExtras).forEach { (n, x) ->
-            listOf(x.needsYou, x.running, x.done, x.failed, x.idle).forEachIndexed { i, s -> check("$n status $i", s.container, s.content) }
+            listOf(x.needsYou, x.running, x.done, x.failed, x.idle, x.waiting).forEachIndexed { i, s -> check("$n status $i", s.container, s.content) }
+            check("$n waiting icon", x.waiting.container, x.waiting.dot, min = 3.0)
         }
         listOf(Color(0xFF152A55), Color(0xFF2B4C8C), Color(0xFF1B3263), Color(0xFF2F5196)).forEach { stop ->
             check("Ask card stop", stop, Color.White, 7.0)

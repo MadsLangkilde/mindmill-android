@@ -14,13 +14,17 @@ class EnergyVad(
     private val marginDb: Double = 12.0,
     private val minDb: Double = -45.0,
     private val warmupMs: Int = 250,
+    /** A quieter stretch this short inside a run, the dip between syllables, keeps the run going. */
+    private val gapMs: Int = 0,
 ) {
     private var floorDb = -60.0
     private var loudMs = 0
+    private var quietMs = 0
     private var elapsedMs = 0
 
     fun reset() {
         loudMs = 0
+        quietMs = 0
         elapsedMs = 0
     }
 
@@ -31,8 +35,12 @@ class EnergyVad(
         val threshold = max(minDb, floorDb + marginDb)
         if (db > threshold && elapsedMs > warmupMs) {
             loudMs += frameMs
+            quietMs = 0
+        } else if (loudMs > 0 && quietMs + frameMs <= gapMs) {
+            quietMs += frameMs
         } else {
             loudMs = 0
+            quietMs = 0
             floorDb = if (db < floorDb) db else floorDb * 0.95 + db * 0.05
         }
         return loudMs >= holdMs

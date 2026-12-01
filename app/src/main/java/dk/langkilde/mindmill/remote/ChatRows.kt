@@ -19,14 +19,24 @@ sealed interface ChatRow {
 object ChatRows {
     private fun quiet(i: ChatItem) = i.role == "tool" || i.role == "status"
 
+    /** A reply the error or limit right after it repeats word for word: only that one shows. */
+    private fun repeated(items: List<ChatItem>, i: Int): Boolean {
+        val next = items.getOrNull(i + 1) ?: return false
+        return items[i].role == "assistant" && (next.role == "error" || next.role == "limit") && next.text.trim() == items[i].text.trim()
+    }
+
     /**
-     * Folds each run of tool and status items into one [ChatRow.Steps]; a user, assistant or error message ends it.
-     * A run of app notes alone (no tool call) stays as messages.
+     * Folds each run of tool and status items into one [ChatRow.Steps]; a user, assistant, error or limit message ends
+     * it. A run of app notes alone (no tool call) stays as messages.
      */
     fun group(items: List<ChatItem>): List<ChatRow> {
         val rows = mutableListOf<ChatRow>()
         var i = 0
         while (i < items.size) {
+            if (repeated(items, i)) {
+                i++
+                continue
+            }
             if (!quiet(items[i])) {
                 rows += ChatRow.Message(i, items[i])
                 i++

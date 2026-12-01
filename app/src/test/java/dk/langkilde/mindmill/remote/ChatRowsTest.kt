@@ -29,6 +29,15 @@ class ChatRowsTest {
         assertTrue(rows[3] is ChatRow.Steps)
     }
 
+    @Test fun aLimitShowsOnceEvenWhenTheReplySaidItToo() {
+        val hit = "You've hit your 5-hour limit · resets 7:30pm"
+        val rows = ChatRows.group(listOf(u("Go"), a(hit), ChatItem("limit", hit), a("Back again"), ChatItem("error", "Other")))
+        assertEquals(listOf("m0", "m2", "m3", "m4"), rows.map { it.key })
+        assertEquals("limit", (rows[1] as ChatRow.Message).item.role)
+        val doubled = ChatRows.group(listOf(a("Failed: no network"), ChatItem("error", " Failed: no network ")))
+        assertEquals(listOf("error"), doubled.map { (it as ChatRow.Message).item.role })
+    }
+
     @Test fun stepsReadAsTheMacWordsThem() {
         assertEquals(ToolSteps.Step("Run tests", "./gradlew test"), ToolSteps.step("Bash\tRun tests\t./gradlew test"))
         assertEquals("Ran the tests", ToolSteps.step("Bash\tcd app && ./gradlew testDebugUnitTest").title)

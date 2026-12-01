@@ -31,6 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -174,6 +175,16 @@ fun DrawerContent(
             DrawerSessionRow(s, open) { openSession(app, ui, nav, s); close() }
         }
 
+        val usage by app.usage.collectAsState()
+        usage?.let { u ->
+            HorizontalDivider(Modifier.padding(vertical = 8.dp, horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
+            Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 4.dp)) {
+                Text("${u.brain} usage", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 8.dp).semantics { heading() })
+                UsageSummary(u)
+            }
+        }
+
         HorizontalDivider(Modifier.padding(vertical = 8.dp, horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
         ScopePicker { navigator.go(it); close() }
         MacPicker { navigator.go(it); close() }
@@ -224,12 +235,13 @@ private fun DrawerSessionRow(s: SessionInfo, open: Boolean, onClick: () -> Unit)
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     fontWeight = if (s.needsYou) FontWeight.SemiBold else null)
                 val status = when {
-                    s.needsYou -> SessionGroups.stateTitle(s.state.ifBlank { "waiting" })
+                    s.needsYou -> listOfNotNull(s.waitsFor ?: SessionGroups.stateTitle(s.state.ifBlank { "waiting" }), s.factoryName).joinToString(" · ")
                     s.busy || s.state == "working" -> "Working"
                     else -> ""
                 }
                 if (status.isNotEmpty()) {
-                    Text(status, style = MaterialTheme.typography.labelSmall,
+                    Text(status, style = MaterialTheme.typography.labelSmall, maxLines = 2,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                         color = if (s.needsYou) extras.needsYou.dot else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }

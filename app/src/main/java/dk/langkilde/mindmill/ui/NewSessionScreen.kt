@@ -21,7 +21,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dk.langkilde.mindmill.remote.jsonOf
 import dk.langkilde.mindmill.remote.text
-import dk.langkilde.mindmill.remote.userMessage
 import kotlinx.coroutines.launch
 
 private val planExamples = listOf(
@@ -51,6 +50,8 @@ fun NewSessionScreen(nav: Nav, mode: Mode) {
     val live by app.liveChat.ui.collectAsState()
     val startLive = rememberLiveStarter()
     var starting by remember { mutableStateOf(false) }
+    var giveBack by remember { mutableStateOf<String?>(null) }
+    val locked = sendLock() != null
     val brain = app.connection.hello?.brain ?: "Claude"
     val voiceUi by app.voice.ui.collectAsState()
     val apiHere = (voiceUi.active || voiceUi.starting) && voiceUi.newSession != null && voiceUi.session == null
@@ -80,7 +81,8 @@ fun NewSessionScreen(nav: Nav, mode: Mode) {
                 val id = r.text("id") ?: throw IllegalStateException("The Mac didn't start a session.")
                 nav.replace(Screen.SessionChat(id, text.lineSequence().first().take(60)))
             } catch (e: Exception) {
-                app.done("Not sent: ${e.userMessage()}", error = true)
+                giveBack = text
+                app.notSent(e)
             } finally {
                 starting = false
             }
@@ -103,7 +105,7 @@ fun NewSessionScreen(nav: Nav, mode: Mode) {
             SectionTitle("Try")
             ChipFlow {
                 (if (mode == Mode.PLAN) planExamples else buildExamples).forEach { e ->
-                    SuggestionChip(onClick = { start(e) }, enabled = !starting, label = { Text(e) })
+                    SuggestionChip(onClick = { start(e) }, enabled = !starting && !locked, label = { Text(e) })
                 }
             }
             if (starting) Loading(Modifier.padding(top = 12.dp), text = "Starting the session…")
@@ -121,6 +123,8 @@ fun NewSessionScreen(nav: Nav, mode: Mode) {
             liveHere = liveHere,
             onLive = { startLive { app.startLiveNew(mode.id, app.currentScope, assistant = mode == Mode.PLAN) } },
             onEndLive = { app.endLive() },
+            giveBack = giveBack,
+            onGivenBack = { giveBack = null },
         )
     }
 }

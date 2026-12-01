@@ -23,18 +23,12 @@ class TestTargetTest {
         assertTrue(TestTarget.list(parseJsonObject("{}")).isEmpty())
     }
 
-    @Test fun aTargetCanBeBuiltUnlessItIsBuildingOrBlocked() {
-        val android = TestTarget("android", "Android app", ready = true)
-        val web = TestTarget("web", "Web preview", ready = false, missing = listOf("Build command"))
+    @Test fun aDeliverySaysWhetherItIsBuildingOrFailed() {
         val building = Delivery.parse(parseJsonObject("""{"id":"d1","target":"android","kind":"apk","title":"Android app","state":"building"}""")!!)!!
-        val done = building.copy(id = "d0", state = "ready")
-        assertEquals(BuildChoice.Build, BuildChoice.of(android, listOf(done), emptySet()))
-        assertEquals(BuildChoice.Building, BuildChoice.of(android, listOf(done, building), emptySet()))
-        assertEquals(BuildChoice.Building, BuildChoice.of(android, emptyList(), setOf("android")))
-        assertEquals(BuildChoice.Blocked("Needs: Build command"), BuildChoice.of(web, emptyList(), emptySet()))
         assertTrue(building.isBuilding)
-        val failed = Delivery.parse(parseJsonObject("""{"id":"d2","kind":"apk","title":"x","state":"failed","message":"Gradle failed."}""")!!)!!
+        val failed = Delivery.parse(parseJsonObject("""{"id":"d2","kind":"apk","title":"x","state":"failed","message":"Gradle failed.","created":1764400000}""")!!)!!
         assertTrue(failed.hasFailed)
         assertEquals("Gradle failed.", failed.message)
+        assertEquals(1764400000.0, failed.created!!, 0.0)
     }
 }

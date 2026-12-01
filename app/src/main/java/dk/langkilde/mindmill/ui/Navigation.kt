@@ -24,6 +24,10 @@ sealed interface Screen {
     @Serializable data object MacMeeting : Screen
     @Serializable data object Factories : Screen
     @Serializable data class FactoryEditor(val id: String?, val duplicate: Boolean = false) : Screen
+    /** One factory's board: its lanes, what's in main, and what it does now. */
+    @Serializable data class FactoryBoard(val id: String, val name: String) : Screen
+    /** One work item on a factory's board: why it needs you, where its code is, and what to do with it. */
+    @Serializable data class FactoryItem(val factory: String, val workItem: Int, val title: String) : Screen
     @Serializable data object Test : Screen
     @Serializable data object Connection : Screen
     @Serializable data object PairMac : Screen
