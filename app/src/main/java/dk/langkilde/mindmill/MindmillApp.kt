@@ -1,5 +1,12 @@
 package dk.langkilde.mindmill
 
+import dk.langkilde.mindmill.remote.Guests
+import dk.langkilde.mindmill.ui.Screen
+import dk.langkilde.mindmill.remote.JoinProof
+import dk.langkilde.mindmill.remote.NetworkInfo
+import dk.langkilde.mindmill.remote.PersonSigner
+import dk.langkilde.mindmill.store.KeystoreSigner
+import dk.langkilde.mindmill.store.NsdNearbyBrowser
 import android.app.Application
 import android.net.ConnectivityManager
 import android.net.Network
@@ -127,6 +134,8 @@ class MindmillApp : Application() {
     lateinit var deliveries: Deliveries
     val confirmations = ConfirmationBroker()
     lateinit var actions: ActionRunner
+    /** Other people's Mindmills the phone joins as a guest. */
+    lateinit var guests: Guests
 
     private val _settings = MutableStateFlow(AppSettings())
     val settings: StateFlow<AppSettings> = _settings
@@ -182,6 +191,9 @@ class MindmillApp : Application() {
             done(why, error = true)
         }
         deliveries = Deliveries(this, rpc, scope)
+        guests = Guests(store, scope, NsdNearbyBrowser(this), ::personSigner, ::deviceName,
+            { connection.pairings.value.macs.map { it.fingerprint }.toSet() }, confirmations::ask)
+        guests.resume()
 
         rpc.addEventListener { e -> scope.launch { handle(e) } }
         rpc.addFrameListener { f -> if (f.kind == "voice") scope.launch { voice.onFrame(f) } }
@@ -371,6 +383,15 @@ class MindmillApp : Application() {
         _settings.value = s
         store.saveSettings(s)
     }
+
+    /** The phone's Mindmill identity for joining other people's Mindmills; null where the Keystore can't make a key. */
+    fun personSigner(): PersonSigner? = runCatching {
+        val s = settings.value
+        KeystoreSigner(s.personName.ifBlank { deviceName() }, s.personEmail).also { it.publicKey }
+    }.getOrNull()
+
+    /** The four words others see for the phone's key. */
+    fun personWords(): String? = personSigner()?.let { JoinProof.words(JoinProof.keyId(it.publicKey)) }
 
     fun deviceName(): String = listOfNotNull(Build.MANUFACTURER.replaceFirstChar { it.uppercase() }, Build.MODEL)
         .distinct().joinToString(" ").ifBlank { "Android phone" }
@@ -606,6 +627,13 @@ class MindmillApp : Application() {
                 voice.configChanged(c)
             }
             "skills.changed" -> forgetSkills()
+            "network.changed" -> scope.launch {
+                val waiting = runCatching { NetworkInfo.parse(call("network.get")).requests.filter { it.waiting } }.getOrNull().orEmpty()
+                waiting.firstOrNull()?.let { r ->
+                    show("${r.name.ifBlank { "Someone" }} wants to join ${connection.pairedMacName ?: "your Mac"}" +
+                        if (waiting.size > 1) " (and ${waiting.size - 1} more)" else "", "Open", Screen.Network)
+                }
+            }
             "usage.changed" -> Usage.parse(e.data).let { u ->
                 _usage.value = u
                 if (!u.limited && _notice.value?.id == limitNotice) dismissNotice()

@@ -40,6 +40,8 @@ object ErrorCodes {
     const val UNKNOWN_METHOD = "unknown_method"
     const val UNAVAILABLE = "unavailable"
     const val FAILED = "failed"
+    /** Someone else's Mindmill doesn't let the phone do that. */
+    const val FORBIDDEN = "forbidden"
     const val TIMEOUT = "timeout"
     const val OFFLINE = "offline"
     /** A usage limit is reached: `session.send` sends nothing until it resets. */

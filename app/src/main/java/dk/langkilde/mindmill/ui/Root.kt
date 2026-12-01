@@ -472,6 +472,11 @@ fun Screen.title(): String = when (this) {
     Screen.Projects -> "Projects"
     is Screen.ProjectEditor -> if (id == null) "New project" else "Edit project"
     Screen.Instances -> "Instances"
+    is Screen.OtherMindmills -> "Other Mindmills"
+    is Screen.GuestMindmill -> "Mindmill"
+    is Screen.GuestFactory -> name
+    Screen.Network -> "Network and sharing"
+    is Screen.FactorySharing -> "Share $name"
     is Screen.AllActions -> area?.let { dk.langkilde.mindmill.remote.ActionInfo.areaTitle(it) } ?: "All actions"
     is Screen.RunAction -> dk.langkilde.mindmill.remote.humanize(name.replace('.', ' '))
     Screen.Knowledge -> "Knowledge"
@@ -755,5 +760,10 @@ private fun ScreenContent(nav: Nav, screen: Screen) {
         is Screen.SkillsTools -> SkillsToolsScreen(nav, s.tab)
         is Screen.SkillEditor -> SkillEditorScreen(nav, s.name, s.location, s.scope)
         is Screen.SharingDefaults -> SharingDefaultsScreen(s.scope)
+        is Screen.OtherMindmills -> OtherMindmillsScreen(nav, s.invite)
+        is Screen.GuestMindmill -> GuestMindmillScreen(nav, s.id)
+        is Screen.GuestFactory -> GuestFactoryScreen(nav, s.mindmill, s.factory)
+        Screen.Network -> NetworkScreen(nav)
+        is Screen.FactorySharing -> FactorySharingScreen(nav, s.id)
     }
 }

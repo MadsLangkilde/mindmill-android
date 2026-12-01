@@ -1,6 +1,7 @@
 package dk.langkilde.mindmill.store
 
 import dk.langkilde.mindmill.remote.HelloInfo
+import dk.langkilde.mindmill.remote.MindmillLink
 import dk.langkilde.mindmill.remote.bool
 import dk.langkilde.mindmill.remote.int
 import dk.langkilde.mindmill.remote.jsonOf
@@ -137,11 +138,15 @@ data class AppSettings(
     val alsoSwitchMac: Boolean = false,
     /** A factory's board as one list to scroll down, instead of lanes side by side. */
     val factoryBoardList: Boolean = false,
+    /** The name and email other people's Mindmills see when the phone joins them. */
+    val personName: String = "",
+    val personEmail: String = "",
 ) {
     fun toJson(): JsonObject = jsonOf(
         FIELD_KEYLESS_ONLY to keylessOnly,
         FIELD_ROUTE_HEADSET to routeToHeadset, FIELD_MEETING_SCREENS to meetingAutoScreens, FIELD_MODE to mode,
         FIELD_WALLPAPER to wallpaperColours, FIELD_ALSO_SWITCH_MAC to alsoSwitchMac, FIELD_FACTORY_BOARD_LIST to factoryBoardList,
+        FIELD_PERSON_NAME to personName, FIELD_PERSON_EMAIL to personEmail,
     )
 
     companion object {
@@ -152,8 +157,10 @@ data class AppSettings(
         const val FIELD_WALLPAPER = "wallpaperColours"
         const val FIELD_ALSO_SWITCH_MAC = "alsoSwitchMac"
         const val FIELD_FACTORY_BOARD_LIST = "factoryBoardList"
+        const val FIELD_PERSON_NAME = "personName"
+        const val FIELD_PERSON_EMAIL = "personEmail"
         val FIELDS = setOf(FIELD_KEYLESS_ONLY, FIELD_ROUTE_HEADSET, FIELD_MEETING_SCREENS, FIELD_MODE, FIELD_WALLPAPER, FIELD_ALSO_SWITCH_MAC,
-            FIELD_FACTORY_BOARD_LIST)
+            FIELD_FACTORY_BOARD_LIST, FIELD_PERSON_NAME, FIELD_PERSON_EMAIL)
 
         /** Before several Macs, the one scope lived here; it moves to the migrated Mac. */
         const val LEGACY_FIELD_SCOPE = "scope"
@@ -166,6 +173,8 @@ data class AppSettings(
             wallpaperColours = o.bool(FIELD_WALLPAPER) ?: false,
             alsoSwitchMac = o.bool(FIELD_ALSO_SWITCH_MAC) ?: false,
             factoryBoardList = o.bool(FIELD_FACTORY_BOARD_LIST) ?: false,
+            personName = o.string(FIELD_PERSON_NAME) ?: "",
+            personEmail = o.string(FIELD_PERSON_EMAIL) ?: "",
         )
     }
 }
@@ -210,11 +219,21 @@ class PairingStore(private val kv: KeyValueStore, private val cipher: BlobCipher
 
     fun saveSettings(s: AppSettings) = kv.put(ENTRY_SETTINGS, s.toJson().toString())
 
+    /** Other people's Mindmills the phone joined: where they are and the certificate to pin. Encrypted like the Macs. */
+    fun loadLinks(): List<MindmillLink> = kv.get(ENTRY_LINKS)?.let { sealed ->
+        cipher.decrypt(sealed)?.let { parseJsonObject(String(it, Charsets.UTF_8)) }.objects(FIELD_LINKS).mapNotNull(MindmillLink::fromJson)
+    }.orEmpty()
+
+    fun saveLinks(links: List<MindmillLink>) =
+        kv.put(ENTRY_LINKS, cipher.encrypt(jsonOf(FIELD_LINKS to links.map { it.toJson() }).toString().toByteArray(Charsets.UTF_8)))
+
     companion object {
         const val ENTRY_PAIRINGS = "pairings"
         const val ENTRY_SETTINGS = "settings"
+        const val ENTRY_LINKS = "mindmills"
+        const val FIELD_LINKS = "links"
         /** One Mac, as the phone kept it before it could pair with several. */
         const val LEGACY_ENTRY_PAIRING = "pairing"
-        val ENTRIES = setOf(ENTRY_PAIRINGS, ENTRY_SETTINGS)
+        val ENTRIES = setOf(ENTRY_PAIRINGS, ENTRY_SETTINGS, ENTRY_LINKS)
     }
 }

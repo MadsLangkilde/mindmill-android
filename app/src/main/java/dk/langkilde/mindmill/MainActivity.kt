@@ -55,7 +55,8 @@ class MainActivity : ComponentActivity() {
         const val OPEN_LIVE = "live"
         const val EXTRA_SESSION = "dk.langkilde.mindmill.SESSION"
 
-        fun screenFor(intent: Intent?): Screen? = when (intent?.getStringExtra(EXTRA_OPEN)) {
+        fun screenFor(intent: Intent?): Screen? = if (intent?.data?.scheme == "mindmill") Screen.OtherMindmills(intent.data.toString())
+        else when (intent?.getStringExtra(EXTRA_OPEN)) {
             OPEN_VOICE -> Screen.Voice
             OPEN_MEETING -> Screen.LiveMeeting
             OPEN_LIVE -> intent.getStringExtra(EXTRA_SESSION)?.let { Screen.SessionChat(it, "Session") }

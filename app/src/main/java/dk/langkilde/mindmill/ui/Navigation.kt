@@ -60,6 +60,16 @@ sealed interface Screen {
     @Serializable data class SkillEditor(val name: String?, val location: String = "user", val scope: String? = null) : Screen
     /** Whether each kind of entry is private or shared by default, in [scope] (the current one when null). */
     @Serializable data class SharingDefaults(val scope: String? = null) : Screen
+    /** Other people's Mindmills: nearby, joined before, or by an [invite] link. */
+    @Serializable data class OtherMindmills(val invite: String? = null) : Screen
+    /** Someone else's Mindmill, by its link id. */
+    @Serializable data class GuestMindmill(val id: String) : Screen
+    /** A factory someone else's Mindmill shares with the phone. */
+    @Serializable data class GuestFactory(val mindmill: String, val factory: String, val name: String) : Screen
+    /** On the phone's Mac: who may connect from other Mindmills, and join requests. */
+    @Serializable data object Network : Screen
+    /** On the phone's Mac: who else may see and use a factory. */
+    @Serializable data class FactorySharing(val id: String, val name: String) : Screen
 }
 
 /** One screen on a back stack; [id] tells two visits of the same screen apart and keys its saved state. */

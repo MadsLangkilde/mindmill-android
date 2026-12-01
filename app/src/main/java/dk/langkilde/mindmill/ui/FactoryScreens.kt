@@ -147,6 +147,8 @@ private fun BoardHeader(b: FactoryBoard, nav: Nav, run: (String, JsonObject) -> 
     var menu by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.Top) {
         Column(Modifier.weight(1f)) {
+            Text("Yours · runs on ${LocalApp.current.connection.pairedMacName ?: "your Mac"}", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 6.dp))
             StatusChip(factoryStatusTitle(b.status), factoryStatus(b.status))
             Text(b.summary, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(top = 8.dp))
         }
@@ -154,6 +156,7 @@ private fun BoardHeader(b: FactoryBoard, nav: Nav, run: (String, JsonObject) -> 
             IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, contentDescription = "More for ${b.name}") }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(text = { Text("Edit") }, onClick = { menu = false; nav.go(Screen.FactoryEditor(b.id)) })
+                DropdownMenuItem(text = { Text("Share…") }, onClick = { menu = false; nav.go(Screen.FactorySharing(b.id, b.name)) })
                 DropdownMenuItem(text = { Text("Move all back to Up next…") }, onClick = { menu = false; onRequeueAll() })
                 DropdownMenuItem(text = { Text("Duplicate") }, onClick = { menu = false; nav.go(Screen.FactoryEditor(b.id, duplicate = true)) })
             }
@@ -233,7 +236,7 @@ private fun BoardLanes(b: FactoryBoard, open: (FactoryBoard.Card) -> Unit) {
 
 /** The lanes one after another, to scroll only up and down. */
 @Composable
-private fun BoardList(b: FactoryBoard, open: (FactoryBoard.Card) -> Unit) {
+internal fun BoardList(b: FactoryBoard, open: (FactoryBoard.Card) -> Unit) {
     b.lanes.forEach { lane ->
         Column(Modifier.fillMaxWidth().padding(top = 12.dp)) { LaneBody(lane, open) }
     }

@@ -38,8 +38,11 @@ class NoKeyTest {
         val mac = StoredPairing("Mac", listOf("192.168.1.5", "mac.local"), 7878, "ab".repeat(32), "device-token", "mac.local", "proj", 7879)
         store.savePairings(Pairings().paired(mac))
         store.saveSettings(AppSettings(keylessOnly = true))
+        store.saveLinks(listOf(dk.langkilde.mindmill.remote.MindmillLink("abcd", "Anna's Mac", "Anna", null, listOf("10.0.0.2"), 7878, "ab".repeat(32))))
 
         assertEquals(PairingStore.ENTRIES, kv.names())
+        val links = parseJsonObject(String(cipher.decrypt(kv.map[PairingStore.ENTRY_LINKS]!!)))!!
+        links.objects(PairingStore.FIELD_LINKS).single().keys.let(::assertNoKeyLike)
         assertNoKeyLike(kv.names())
 
         val all = parseJsonObject(String(cipher.decrypt(kv.map[PairingStore.ENTRY_PAIRINGS]!!)))!!
