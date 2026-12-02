@@ -79,8 +79,22 @@ sealed interface ConnectionState {
     /** Several tries failed: say why and how to fix it. Still retries at [retryAtMillis]. */
     data class Unreachable(val macName: String, val problem: ConnectionProblem, val attempt: Int, val retryAtMillis: Long) : ConnectionState
 
+    /**
+     * The Mac is there but Mindmill isn't running on it (closed, or Remote off): not an error. [canStart] when the Mac's
+     * launcher can open it from the phone; [declined] once the user said not now. The phone keeps checking quietly.
+     */
+    data class MacClosed(val macName: String, val canStart: Boolean, val declined: Boolean) : ConnectionState
+
     data class Unauthorized(val message: String) : ConnectionState
 }
+
+/**
+ * Whether a failed try means Mindmill is closed on a Mac that is there: it refused the connection (nothing listens
+ * on the port), or its launcher greeted. Not when the phone is offline or the certificate is wrong.
+ */
+fun mindmillClosed(problem: ConnectionProblem, launcherGreets: Boolean): Boolean =
+    problem.kind != ConnectionProblem.Kind.NO_NETWORK && !problem.needsUser &&
+        (problem.kind == ConnectionProblem.Kind.REFUSED || launcherGreets)
 
 val ConnectionState.isConnected get() = this is ConnectionState.Connected
 
@@ -90,6 +104,7 @@ val ConnectionState.macName: String?
         is ConnectionState.Connected -> macName
         is ConnectionState.Reconnecting -> macName
         is ConnectionState.Unreachable -> macName
+        is ConnectionState.MacClosed -> macName
         else -> null
     }
 

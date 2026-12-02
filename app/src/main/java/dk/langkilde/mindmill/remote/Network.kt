@@ -188,7 +188,17 @@ data class MindmillLink(
     val port: Int = 7878,
     val fingerprint: String,
     val invite: String? = null,
+    /** Who it lets in, as it announces nearby (`off`, `ask`, `teamOrAsk`, `teamOnly`, `anyone`); not kept. */
+    val joining: String? = null,
+    /** How it lets a phone pair, as it says when found (`open`: no code, `code`, `off`); not kept. */
+    val pairing: String? = null,
 ) {
+    /** Its owner lets any phone pair without a code. */
+    val pairsWithoutCode: Boolean get() = pairing == "open"
+
+    /** Takes other people's Mindmills, as far as its announcement says. */
+    val takesOthers: Boolean get() = joining != "off"
+
     fun toJson(): JsonObject = jsonOf("id" to id, "name" to name, "owner" to owner, "service" to service, "hosts" to hosts,
         "port" to port, "fingerprint" to fingerprint, "invite" to invite)
 
@@ -196,7 +206,7 @@ data class MindmillLink(
     fun merged(found: MindmillLink) = copy(
         name = found.name, owner = found.owner.ifBlank { owner }, service = found.service ?: service,
         hosts = found.hosts.ifEmpty { hosts }, port = if (found.hosts.isEmpty()) port else found.port,
-        invite = found.invite ?: invite,
+        invite = found.invite ?: invite, joining = found.joining ?: joining, pairing = found.pairing ?: pairing,
     )
 
     companion object {
@@ -206,6 +216,14 @@ data class MindmillLink(
             val fp = o.string("fingerprint")?.takeIf { it.length >= 16 } ?: return null
             return MindmillLink(o.string("id") ?: idOf(fp), o.string("name") ?: "Mindmill", o.string("owner") ?: "", o.string("service"),
                 o.strings("hosts"), o.int("port") ?: 7878, fp.lowercase(), o.string("invite"))
+        }
+
+        /** One entry of the Mac's `network.nearby`. */
+        fun fromNearby(o: JsonObject): MindmillLink? {
+            val fp = o.string("fingerprint")?.takeIf { it.length >= 16 } ?: return null
+            val hosts = o.strings("hosts").ifEmpty { return null }
+            return MindmillLink(idOf(fp), o.string("name") ?: "Mindmill", o.string("owner") ?: "", null, hosts, o.int("port") ?: 7878,
+                fp.lowercase(), joining = when (o.bool("takesOthers")) { true -> "on"; false -> "off"; null -> null })
         }
 
         /** `mindmill://join?v=1&hosts=…&port=…&fp=…&invite=…&name=…&owner=…`; null when it isn't one. */
@@ -226,7 +244,8 @@ data class MindmillLink(
         /** A Mindmill announced nearby, from its service name, TXT record and resolved address. */
         fun nearby(service: String, txt: Map<String, String>, host: String?, port: Int?): MindmillLink? {
             val fp = txt["fp"]?.takeIf { it.length >= 16 } ?: return null
-            return MindmillLink(idOf(fp), service, txt["owner"].orEmpty(), service, listOfNotNull(host), port ?: 7878, fp.lowercase())
+            return MindmillLink(idOf(fp), service, txt["owner"].orEmpty(), service, listOfNotNull(host), port ?: 7878, fp.lowercase(),
+                joining = txt["joining"]?.ifBlank { null }, pairing = txt["pair"]?.ifBlank { null })
         }
     }
 }

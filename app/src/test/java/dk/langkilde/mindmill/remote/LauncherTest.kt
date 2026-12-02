@@ -118,6 +118,32 @@ class MacLauncherTest {
     }
 
     @Test
+    fun aGreetingMeansTheMacIsThereAndNothingIsSent() = runBlocking {
+        val port = mac { "OK started" }
+        assertTrue(launcher.awake(listOf("127.0.0.1"), port))
+        Thread.sleep(200)
+        assertTrue(heard.none { it?.startsWith("START") == true })
+        val ssh = mac(greeting = "SSH-2.0-OpenSSH_9.0") { null }
+        assertFalse(launcher.awake(listOf("127.0.0.1"), ssh))
+        val closed = java.net.ServerSocket(0).use { it.localPort }
+        assertFalse(launcher.awake(listOf("127.0.0.1"), closed))
+    }
+
+    @Test
+    fun mindmillIsClosedWhenTheMacRefusesOrItsLauncherGreets() {
+        fun p(k: ConnectionProblem.Kind) = ConnectionProblem(k)
+        assertTrue(mindmillClosed(p(ConnectionProblem.Kind.REFUSED), launcherGreets = false))
+        assertTrue(mindmillClosed(p(ConnectionProblem.Kind.TIMEOUT), launcherGreets = true))
+        assertFalse(mindmillClosed(p(ConnectionProblem.Kind.TIMEOUT), launcherGreets = false))
+        assertFalse(mindmillClosed(p(ConnectionProblem.Kind.NO_NETWORK), launcherGreets = true))
+        assertFalse(mindmillClosed(p(ConnectionProblem.Kind.CERTIFICATE), launcherGreets = true))
+        val mac = dk.langkilde.mindmill.store.StoredPairing("Studio", listOf("10.0.0.2"), 7878, "ab".repeat(32), "t", null, null, 7879)
+        assertTrue(canStartMindmill(mac, ConnectionState.MacClosed("Studio", canStart = true, declined = true)))
+        assertFalse(canStartMindmill(mac.copy(launcherPort = null), ConnectionState.MacClosed("Studio", canStart = false, declined = false)))
+        assertEquals("Studio", ConnectionState.MacClosed("Studio", true, false).macName)
+    }
+
+    @Test
     fun aNoIsRefused() = runBlocking {
         val port = mac { "NO" }
         assertEquals(LaunchResult.REFUSED, launcher.start(listOf("127.0.0.1"), port, token))

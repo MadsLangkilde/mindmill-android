@@ -2,6 +2,7 @@ package dk.langkilde.mindmill.store
 
 import dk.langkilde.mindmill.remote.HelloInfo
 import dk.langkilde.mindmill.remote.MindmillLink
+import dk.langkilde.mindmill.remote.TailnetComputer
 import dk.langkilde.mindmill.remote.bool
 import dk.langkilde.mindmill.remote.int
 import dk.langkilde.mindmill.remote.jsonOf
@@ -227,13 +228,23 @@ class PairingStore(private val kv: KeyValueStore, private val cipher: BlobCipher
     fun saveLinks(links: List<MindmillLink>) =
         kv.put(ENTRY_LINKS, cipher.encrypt(jsonOf(FIELD_LINKS to links.map { it.toJson() }).toString().toByteArray(Charsets.UTF_8)))
 
+    /** The computers on the user's tailnet, as a Mac last listed them: where the phone looks for Mindmills itself. */
+    fun loadTailnet(): List<TailnetComputer> = kv.get(ENTRY_TAILNET)?.let { sealed ->
+        cipher.decrypt(sealed)?.let { parseJsonObject(String(it, Charsets.UTF_8)) }.objects(FIELD_COMPUTERS).mapNotNull(TailnetComputer::fromJson)
+    }.orEmpty()
+
+    fun saveTailnet(list: List<TailnetComputer>) =
+        kv.put(ENTRY_TAILNET, cipher.encrypt(jsonOf(FIELD_COMPUTERS to list.map { it.toJson() }).toString().toByteArray(Charsets.UTF_8)))
+
     companion object {
+        const val ENTRY_TAILNET = "tailnet"
+        const val FIELD_COMPUTERS = "computers"
         const val ENTRY_PAIRINGS = "pairings"
         const val ENTRY_SETTINGS = "settings"
         const val ENTRY_LINKS = "mindmills"
         const val FIELD_LINKS = "links"
         /** One Mac, as the phone kept it before it could pair with several. */
         const val LEGACY_ENTRY_PAIRING = "pairing"
-        val ENTRIES = setOf(ENTRY_PAIRINGS, ENTRY_SETTINGS, ENTRY_LINKS)
+        val ENTRIES = setOf(ENTRY_PAIRINGS, ENTRY_SETTINGS, ENTRY_LINKS, ENTRY_TAILNET)
     }
 }

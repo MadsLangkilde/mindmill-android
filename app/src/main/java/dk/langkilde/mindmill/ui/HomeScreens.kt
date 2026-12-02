@@ -138,6 +138,7 @@ fun HomeScreen(nav: Nav) {
                 ),
             )
         }
+        item(key = "nearby") { NearbyMindmills(nav) }
         meetings.value?.let { m -> meetingsToday(m.data, nav) }
         if (waiting.isNotEmpty()) {
             item(key = "waiting-title") { SectionTitle("Sessions waiting for you") }

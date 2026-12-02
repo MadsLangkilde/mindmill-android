@@ -36,6 +36,10 @@ import dk.langkilde.mindmill.remote.Usage
 import dk.langkilde.mindmill.remote.bool
 import dk.langkilde.mindmill.remote.deliverTest
 import dk.langkilde.mindmill.remote.jsonOf
+import dk.langkilde.mindmill.remote.MindmillLink
+import dk.langkilde.mindmill.remote.PairOfferListener
+import dk.langkilde.mindmill.remote.TailnetComputer
+import dk.langkilde.mindmill.remote.objects
 import dk.langkilde.mindmill.remote.string
 import dk.langkilde.mindmill.remote.text
 import dk.langkilde.mindmill.remote.userMessage
@@ -425,6 +429,28 @@ class MindmillApp : Application() {
     }
 
     suspend fun runAction(name: String, params: JsonObject = EmptyJson): ActionOutcome = actions.run(name, params)
+
+    /** Asks the Mac for the Mindmills it finds on its network and tailnet; an older Mac without it is left alone. */
+    suspend fun lookViaMac(refresh: Boolean = false) {
+        if (connection.state.value !is ConnectionState.Connected) return
+        val r = runCatching { rpc.call("network.nearby", jsonOf("refresh" to refresh), 30_000) }.getOrNull() ?: return
+        guests.foundByMac(r.objects("mindmills").mapNotNull(MindmillLink::fromNearby), r.objects("computers").mapNotNull(TailnetComputer::fromJson))
+    }
+
+    /** Macs on the tailnet offering to pair reach the phone here while the app is open. */
+    val offerListener by lazy { PairOfferListener(::deviceName, { o -> scope.launch { guests.offered(o) } }) }
+
+    /** The app came to the front: look on Wi-Fi (Bonjour), listen for offers, and ask the tailnet computers known. */
+    fun appShown() {
+        guests.startBrowsing()
+        offerListener.start()
+        scope.launch { guests.searchTailnet() }
+    }
+
+    fun appHidden() {
+        guests.stopBrowsing()
+        offerListener.stop()
+    }
 
     /** Runs an action and says how it went at the bottom of the screen. */
     suspend fun runAndReport(name: String, params: JsonObject = EmptyJson): ActionOutcome? = try {

@@ -92,7 +92,7 @@ class PairingsTest {
         assertEquals(listOf(old.copy(scope = "acme")), loaded.macs)
         assertEquals(old.fingerprint, loaded.active?.fingerprint)
 
-        assertEquals(PairingStore.ENTRIES - PairingStore.ENTRY_LINKS, kv.names())
+        assertEquals(PairingStore.ENTRIES - PairingStore.ENTRY_LINKS - PairingStore.ENTRY_TAILNET, kv.names())
         val settings = parseJsonObject(kv.get(PairingStore.ENTRY_SETTINGS)!!)!!
         assertFalse(settings.containsKey(AppSettings.LEGACY_FIELD_SCOPE))
         assertEquals(AppSettings(keylessOnly = true, mode = "build"), store.loadSettings())

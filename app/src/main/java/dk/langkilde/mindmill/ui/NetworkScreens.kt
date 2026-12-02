@@ -1,5 +1,9 @@
 package dk.langkilde.mindmill.ui
 
+import androidx.compose.ui.Alignment
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,6 +43,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import dk.langkilde.mindmill.remote.NearbyMindmill
+import dk.langkilde.mindmill.remote.MindmillProbe
+import dk.langkilde.mindmill.remote.ConnectionState
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.rememberCoroutineScope
 import dk.langkilde.mindmill.remote.AccessRule
 import dk.langkilde.mindmill.remote.Audience
 import dk.langkilde.mindmill.remote.FactoryBoard
@@ -68,6 +78,144 @@ private fun stateStatus(s: GuestState?): Status = when (s) {
 
 // MARK: Other people's Mindmills (as a guest)
 
+/**
+ * Every Mindmill announced on this network, on Home: the phone's own Macs (marked, with a switch), the ones joined
+ * before, and new ones to join or, when it's the user's own unpaired Mac, to pair. Nothing shows while none is found.
+ */
+@Composable
+fun NearbyMindmills(nav: Nav) {
+    val app = LocalApp.current
+    val found by app.guests.found.collectAsState()
+    val pairings by app.connection.pairings.collectAsState()
+    val saved by app.guests.saved.collectAsState()
+    val connections by app.guests.connections.collectAsState()
+    LookViaMac()
+    val list = NearbyMindmill.of(found, pairings.macs.map { it.fingerprint }.toSet(), pairings.active?.fingerprint, saved.map { it.id }.toSet())
+    if (list.isEmpty()) return
+    Column {
+        SectionTitle("On this network")
+        GroupCard {
+            list.forEachIndexed { i, n ->
+                val l = n.link
+                val mac = pairings.macs.firstOrNull { it.isMac(l.fingerprint) }
+                val st = connections[l.id]?.state?.collectAsState()?.value
+                fun open() {
+                    if (st == null || st == GuestState.Idle) app.guests.connect(l)
+                    nav.go(Screen.GuestMindmill(l.id))
+                }
+                ListRow(
+                    mac?.macName ?: l.name,
+                    subtitle = when (n.kind) {
+                        NearbyMindmill.Kind.ACTIVE_MAC -> "Your Mac · this phone uses it"
+                        NearbyMindmill.Kind.OWN_MAC -> "Your Mac · paired"
+                        NearbyMindmill.Kind.JOINED -> listOfNotNull(l.owner.ifBlank { null }?.let { "$it's" }, st?.title ?: "Not connected").joinToString(" · ")
+                        NearbyMindmill.Kind.NEW -> listOfNotNull(l.owner.ifBlank { null }?.let { "$it's Mindmill" }, joiningText(l.joining)).joinToString(" · ")
+                    },
+                    onClick = when (n.kind) {
+                        NearbyMindmill.Kind.ACTIVE_MAC -> null
+                        NearbyMindmill.Kind.OWN_MAC -> ({ app.switchMac(l.fingerprint); Unit })
+                        NearbyMindmill.Kind.JOINED -> ::open
+                        NearbyMindmill.Kind.NEW -> if (l.takesOthers) ::open else null
+                    },
+                    leading = { IconBadge(Icons.Default.Computer, size = 36.dp) },
+                    divider = i < list.lastIndex,
+                    trailing = when (n.kind) {
+                        NearbyMindmill.Kind.ACTIVE_MAC -> ({ StatusChip("Yours", Status.RUNNING) })
+                        NearbyMindmill.Kind.JOINED -> ({ StatusChip(if (st == GuestState.Admitted) "Connected" else if (st is GuestState.Pending) "Waiting" else "Off", stateStatus(st)) })
+                        else -> null
+                    },
+                    below = when (n.kind) {
+                        NearbyMindmill.Kind.OWN_MAC -> ({ OutlinedButton(onClick = { app.switchMac(l.fingerprint); Unit }) { Text("Switch to it") } })
+                        NearbyMindmill.Kind.NEW -> ({
+                            ChipFlow {
+                                if (l.takesOthers) Button(onClick = ::open) { Text("Join") }
+                                OutlinedButton(onClick = { nav.go(Screen.PairMac(l.name, l.hosts, l.port, l.fingerprint)) }) { Text("It's my Mac: pair") }
+                            }
+                        })
+                        else -> null
+                    },
+                )
+            }
+        }
+    }
+}
+
+/** A spinner for the first seconds of looking (and while the tailnet is asked); only then [empty], if still nothing. */
+@Composable
+fun SearchingThenEmpty(empty: String) {
+    val app = LocalApp.current
+    val searching by app.guests.searching.collectAsState()
+    var waited by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        app.guests.searchTailnet()
+        delay(12_000)
+        waited = true
+    }
+    if (searching || !waited) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            Text("Looking on Wi-Fi and Tailscale…", style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 12.dp))
+        }
+    } else {
+        EmptyState(empty)
+    }
+}
+
+/** While shown and connected: asks the Mac every minute for the Mindmills on its network and tailnet. */
+@Composable
+fun LookViaMac() {
+    val app = LocalApp.current
+    val connected = app.connection.state.collectAsState().value is ConnectionState.Connected
+    LaunchedEffect(connected) {
+        while (connected) {
+            app.lookViaMac()
+            delay(60_000)
+        }
+    }
+}
+
+/**
+ * Finding a Mindmill by its Tailscale name or address, where nothing is announced: the phone asks that machine
+ * directly and hands back what it found.
+ */
+@Composable
+fun FindByName(button: String, onFound: (MindmillLink) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var text by rememberSaveable { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var problem by remember { mutableStateOf<String?>(null) }
+    OutlinedTextField(text, { text = it; problem = null }, label = { Text("Tailscale name or address") },
+        placeholder = { Text("studio-mac") }, singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth())
+    problem?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 4.dp)) }
+    ChipFlow(Modifier.padding(top = 8.dp)) {
+        Button(enabled = text.isNotBlank() && !busy, onClick = {
+            val target = MindmillProbe.parseTarget(text)
+            if (target == null) {
+                problem = "Type a machine name like studio-mac, or an address like 100.101.102.103."
+                return@Button
+            }
+            busy = true
+            scope.launch {
+                MindmillProbe.ask(target.first, target.second)
+                    .onSuccess { onFound(it) }
+                    .onFailure { problem = it.message ?: "Nothing answered." }
+                busy = false
+            }
+        }) { Text(if (busy) "Looking…" else button) }
+    }
+}
+
+/** What a nearby Mindmill's announcement says about letting others in. */
+fun joiningText(joining: String?): String? = when (joining) {
+    "off" -> "doesn't take other Mindmills now"
+    "ask" -> "asks its owner to let you in"
+    "teamOrAsk" -> "lets its team in, asks for others"
+    "teamOnly" -> "only its team"
+    "anyone" -> "lets anyone in"
+    else -> null
+}
+
 /** Mindmills nearby and joined before, joining one by an invite link, and the name others see. */
 @Composable
 fun OtherMindmillsScreen(nav: Nav, invite: String?) {
@@ -82,6 +230,7 @@ fun OtherMindmillsScreen(nav: Nav, invite: String?) {
     var problem by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) { app.guests.startBrowsing() }
+    LookViaMac()
     LaunchedEffect(invite) {
         if (invite != null) app.guests.openInvite(invite)?.let { nav.go(Screen.GuestMindmill(it.id)) }
     }
@@ -105,13 +254,13 @@ fun OtherMindmillsScreen(nav: Nav, invite: String?) {
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
         }
         item { SectionTitle("Mindmills") }
-        if (all.isEmpty()) item { EmptyState("None nearby. Others show here when they share theirs, or open an invite link.") }
+        if (all.isEmpty()) item { SearchingThenEmpty("None found yet. Mindmills on the same Wi-Fi or your Tailscale show here when their owners share them; or open an invite link.") }
         items(all, key = { it.id }) { l ->
             val c = connections[l.id]
             val st = c?.state?.collectAsState()?.value
             ListRow(
                 l.name,
-                subtitle = listOf(l.owner.ifBlank { null }, if (st == null) (if (l in nearby && saved.none { it.id == l.id }) "Nearby" else "Not connected") else st.title)
+                subtitle = listOf(l.owner.ifBlank { null }, if (st == null) (if (l in nearby && saved.none { it.id == l.id }) listOfNotNull("Nearby", joiningText(l.joining)).joinToString(", ") else "Not connected") else st.title)
                     .filterNotNull().joinToString(" · "),
                 onClick = {
                     if (c == null || st == GuestState.Idle) app.guests.connect(l)
@@ -120,6 +269,15 @@ fun OtherMindmillsScreen(nav: Nav, invite: String?) {
                 leading = { IconBadge(Icons.Default.Computer, size = 36.dp) },
                 trailing = { StatusChip(if (st == GuestState.Admitted) "Connected" else if (st is GuestState.Pending) "Waiting" else "Off", stateStatus(st)) },
             )
+        }
+        item {
+            SectionTitle("Find by name")
+            Text("On Tailscale nothing is announced. Type the other machine's name to find its Mindmill.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 8.dp))
+            FindByName("Find") { l ->
+                app.guests.connect(l)
+                nav.go(Screen.GuestMindmill(l.id))
+            }
         }
         item {
             SectionTitle("Invite link")

@@ -44,6 +44,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -58,9 +59,14 @@ import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
+import dk.langkilde.mindmill.remote.MindmillLink
+import dk.langkilde.mindmill.remote.NearbyMindmill
 import dk.langkilde.mindmill.remote.PairingInvite
 import dk.langkilde.mindmill.remote.userMessage
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.LaunchedEffect
 import java.util.concurrent.Executors
 
 /** What went wrong pairing, with what to do next. */
@@ -85,14 +91,15 @@ private fun pairingProblem(e: Exception, mac: String): PairingProblem = when {
  * already paired stay, and the new one becomes the active one.
  */
 @Composable
-fun PairingScreen(reason: String?, embedded: Boolean = false, onPaired: () -> Unit = {}) {
+fun PairingScreen(reason: String?, embedded: Boolean = false, onPaired: () -> Unit = {}, start: PairingInvite? = null) {
     val app = LocalApp.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var invite by remember { mutableStateOf<PairingInvite?>(null) }
-    var code by remember { mutableStateOf("") }
+    var invite by remember { mutableStateOf(start) }
+    var code by remember { mutableStateOf(start?.code.orEmpty()) }
     var pasted by remember { mutableStateOf("") }
     var scanning by remember { mutableStateOf(false) }
+    var way by rememberSaveable { mutableStateOf(PairWay.FIND) }
     var busy by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<PairingProblem?>(null) }
     var scanProblem by remember { mutableStateOf<String?>(null) }
@@ -152,40 +159,73 @@ fun PairingScreen(reason: String?, embedded: Boolean = false, onPaired: () -> Un
                 },
                 style = MaterialTheme.typography.bodyMedium,
             )
-            SectionCard("On the Mac") {
-                Text("1. Open Mindmill → Settings → Remote.", style = MaterialTheme.typography.bodyMedium)
-                Text("2. Turn Remote on.", style = MaterialTheme.typography.bodyMedium)
-                Text("3. Click Show Pairing Code.", style = MaterialTheme.typography.bodyMedium)
+            fun pick(l: MindmillLink) {
+                val i = PairingInvite(l.hosts, l.port, l.fingerprint, "", l.name)
+                invite = i
+                code = ""
+                problem = null
+                scanProblem = null
+                scanning = false
+                if (l.pairsWithoutCode) pair(i)
             }
-            scanProblem?.let { NoticeBar(it, error = true, onDismiss = { scanProblem = null }, modifier = Modifier.padding(vertical = 4.dp)) }
-            if (scanning) {
-                Text("Point the camera at the QR code.", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 8.dp))
-                QrScanner(
-                    onCode = { text -> if (!accept(text)) scanProblem = "That QR code isn't a Mindmill pairing code." },
-                    modifier = Modifier.fillMaxWidth().aspectRatio(1f).padding(vertical = 12.dp),
-                )
-                TextButton(onClick = { scanning = false }) { Text("Stop scanning") }
-            } else {
-                Button(onClick = ::scanAgain, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) { Text("Scan the QR code") }
+            ChipFlow(Modifier.padding(top = 12.dp, bottom = 4.dp)) {
+                PairWay.entries.forEach { w ->
+                    Choice(w.title, way == w) {
+                        way = w
+                        if (w != PairWay.QR) scanning = false
+                    }
+                }
             }
-            MoreOptions("Paste the invite instead") {
-                OutlinedTextField(
-                    value = pasted, onValueChange = { pasted = it },
-                    label = { Text("kb://pair?…") }, modifier = Modifier.fillMaxWidth(), minLines = 2,
-                )
-                TextButton(onClick = {
-                    val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
-                    clip?.getItemAt(0)?.coerceToText(context)?.toString()?.let { pasted = it }
-                }) { Text("Paste from clipboard") }
-                Button(
-                    onClick = { if (!accept(pasted)) scanProblem = "That isn't a Mindmill invite. It starts with kb://pair?" },
-                    enabled = pasted.isNotBlank(),
-                ) { Text("Use this invite") }
+            when (way) {
+                PairWay.FIND -> FindMacs(::pick)
+                PairWay.QR -> {
+                    SectionCard("On the Mac") {
+                        Text("1. Open Mindmill → Settings → Remote and turn Remote on.", style = MaterialTheme.typography.bodyMedium)
+                        Text("2. Click Show Pairing Code.", style = MaterialTheme.typography.bodyMedium)
+                        Text("3. Scan the QR code it shows.", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    scanProblem?.let { NoticeBar(it, error = true, onDismiss = { scanProblem = null }, modifier = Modifier.padding(vertical = 4.dp)) }
+                    if (scanning) {
+                        Text("Point the camera at the QR code.", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 8.dp))
+                        QrScanner(
+                            onCode = { text -> if (!accept(text)) scanProblem = "That QR code isn't a Mindmill pairing code." },
+                            modifier = Modifier.fillMaxWidth().aspectRatio(1f).padding(vertical = 12.dp),
+                        )
+                        TextButton(onClick = { scanning = false }) { Text("Stop scanning") }
+                    } else {
+                        Button(onClick = ::scanAgain, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) { Text("Scan the QR code") }
+                    }
+                }
+                PairWay.NAME -> {
+                    SectionCard("The Mac's name") {
+                        Text("Its Tailscale name (like studio-mac) or address. You type the code the Mac shows next.",
+                            style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 8.dp))
+                        FindByName("Find the Mac", ::pick)
+                    }
+                    scanProblem?.let { NoticeBar(it, error = true, onDismiss = { scanProblem = null }, modifier = Modifier.padding(vertical = 4.dp)) }
+                    SectionCard("Or an invite") {
+                        OutlinedTextField(
+                            value = pasted, onValueChange = { pasted = it },
+                            label = { Text("kb://pair?…") }, modifier = Modifier.fillMaxWidth(), minLines = 2,
+                        )
+                        ChipFlow(Modifier.padding(top = 8.dp)) {
+                            OutlinedButton(onClick = {
+                                val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
+                                clip?.getItemAt(0)?.coerceToText(context)?.toString()?.let { pasted = it }
+                            }) { Text("Paste") }
+                            Button(
+                                onClick = { if (!accept(pasted)) scanProblem = "That isn't a Mindmill invite. It starts with kb://pair?" },
+                                enabled = pasted.isNotBlank(),
+                            ) { Text("Use this invite") }
+                        }
+                    }
+                }
             }
         } else {
             SectionCard("Pairing with ${found.name}") {
                 Text(
-                    "Check that the 6-digit code matches the one the Mac shows, then tap Pair.",
+                    if (found.code.isEmpty()) "On ${found.name}, open Mindmill → Settings → Remote and click Show Pairing Code. Type the 6-digit code it shows, then tap Pair."
+                    else "Check that the 6-digit code matches the one the Mac shows, then tap Pair.",
                     style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 8.dp),
                 )
                 OutlinedTextField(
@@ -239,6 +279,103 @@ fun PairingScreen(reason: String?, embedded: Boolean = false, onPaired: () -> Un
         }
     }
 }
+
+/** The ways to pair, one shown at a time. */
+private enum class PairWay(val title: String) { FIND("Find"), QR("QR code"), NAME("Name or link") }
+
+/**
+ * Macs found without typing anything: on the same Wi-Fi (Bonjour), offering to pair over Tailscale while their code
+ * shows, or found on the tailnet computers the phone knows. Paired Macs are left out.
+ */
+@Composable
+private fun FindMacs(pick: (MindmillLink) -> Unit) {
+    val app = LocalApp.current
+    val scope = rememberCoroutineScope()
+    val found by app.guests.found.collectAsState()
+    val offers by app.guests.offers.collectAsState()
+    val searching by app.guests.searching.collectAsState()
+    val pairings by app.connection.pairings.collectAsState()
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    var startedAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        app.guests.searchTailnet()
+        while (true) {
+            delay(1_000)
+            now = System.currentTimeMillis()
+        }
+    }
+    LookViaMac()
+    val live = offers.filter { it.live(now) }.map { it.link.id }.toSet()
+    val list = NearbyMindmill.of(found, pairings.macs.map { it.fingerprint }.toSet(), pairings.active?.fingerprint, emptySet(), live)
+        .filter { it.kind == NearbyMindmill.Kind.NEW }
+    val looking = searching || now - startedAt < LOOK_MS
+    Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (looking) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+        Text(
+            if (looking) "Looking on Wi-Fi and Tailscale…" else "Still looking on Wi-Fi and Tailscale",
+            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f).padding(start = if (looking) 10.dp else 0.dp),
+        )
+        if (!looking) TextButton(onClick = {
+            startedAt = System.currentTimeMillis()
+            now = startedAt
+            scope.launch {
+                app.lookViaMac(refresh = true)
+                app.guests.searchTailnet(force = true)
+            }
+        }) { Text("Look again") }
+    }
+    when {
+        list.isNotEmpty() -> {
+            SectionCard {
+                list.forEachIndexed { i, n ->
+                    ListRow(
+                        n.link.name,
+                        subtitle = listOfNotNull(
+                            n.link.owner.ifBlank { null }?.let { "$it's Mindmill" },
+                            when {
+                                n.link.pairsWithoutCode -> "pairs without a code"
+                                n.offering -> "showing its pairing code"
+                                else -> null
+                            },
+                        ).joinToString(" · ").ifBlank { null },
+                        onClick = { pick(n.link) },
+                        leading = { IconBadge(Icons.Default.LaptopMac, size = 36.dp) },
+                        divider = i < list.lastIndex,
+                        trailing = {
+                            when {
+                                n.link.pairsWithoutCode -> Button(onClick = { pick(n.link) }) { Text("Pair") }
+                                n.offering -> StatusChip("Ready", Status.RUNNING)
+                                else -> TextButton(onClick = { pick(n.link) }) { Text("Pair") }
+                            }
+                        },
+                    )
+                }
+            }
+            Text(
+                if (list.all { it.link.pairsWithoutCode }) "Tap a Mac to pair with it." else "Tap a Mac, then type the 6-digit code it shows.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+        looking -> SectionCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.5.dp)
+                Text("Searching for Macs with Mindmill…", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(start = 14.dp))
+            }
+        }
+        else -> SectionCard {
+            Text("No Mac found yet", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "On the Mac, open Mindmill → Settings → Remote and click Show Pairing Code, or let phones pair without a " +
+                    "code. A Mac on the same Wi-Fi or on Tailscale then shows up here by itself; keep this screen open.",
+                style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+    }
+}
+
+/** How long the phone looks before saying it found nothing. */
+private const val LOOK_MS = 12_000L
 
 /** While the active Mac needs pairing again: the other paired Macs to use instead, and removing this one. */
 @Composable

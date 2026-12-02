@@ -63,6 +63,23 @@ class MacLauncher(private val connectTimeoutMs: Int = 3_000, private val readTim
         if (refused) LaunchResult.REFUSED else LaunchResult.NO_ANSWER
     }
 
+    /**
+     * Whether the launcher greets on any of [hosts]: the Mac is awake and reachable, so when Mindmill doesn't answer,
+     * it is closed there. Nothing is sent; the launcher drops the connection by itself.
+     */
+    suspend fun awake(hosts: List<String>, port: Int): Boolean = withContext(Dispatchers.IO) {
+        hosts.any { host ->
+            runCatching {
+                val address = InetSocketAddress(host, port)
+                !address.isUnresolved && Socket().use { s ->
+                    s.connect(address, connectTimeoutMs)
+                    s.soTimeout = readTimeoutMs
+                    parseGreeting(readLine(s.getInputStream())) != null
+                }
+            }.getOrDefault(false)
+        }
+    }
+
     /** One host; null when nothing that speaks the launcher's protocol answered there. */
     fun ask(host: String, port: Int, token: String): LaunchResult? = try {
         val address = InetSocketAddress(host, port)

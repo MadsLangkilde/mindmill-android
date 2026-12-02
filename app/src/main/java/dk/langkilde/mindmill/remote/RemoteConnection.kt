@@ -93,6 +93,11 @@ class RemoteConnection(
     /** Asking the active Mac's launcher to start Mindmill, and what it said. */
     val launch: StateFlow<LaunchState> = _launch
 
+    /** The user said not now to starting Mindmill on the Mac; until it connects again. */
+    @Volatile private var declined = false
+    /** The next try shows itself (the user asked to connect) even while Mindmill is known to be closed. */
+    @Volatile private var loud = false
+
     /** False while Android says there is no network at all; set by the app's network callback. */
     @Volatile var networkAvailable = true
         private set
@@ -132,13 +137,24 @@ class RemoteConnection(
         }
     }
 
-    /** Asks the active Mac's launcher to start Mindmill, then connects at once and keeps trying while it starts. */
+    /**
+     * Starts Mindmill on the active Mac: first just connects, in case it was opened there meanwhile; only then asks the
+     * Mac's launcher to open it, and keeps trying while it starts.
+     */
     fun startMac() {
         val pairing = active ?: return
         val port = pairing.launcherPort ?: return
         if (_launch.value is LaunchState.Asking) return
         _launch.value = LaunchState.Asking(pairing.macName)
+        declined = false
         scope.launch {
+            machine?.reset()
+            loud = true
+            retryNow()
+            if (withTimeoutOrNull(3_000) { state.first { it is ConnectionState.Connected } } != null) {
+                _launch.value = LaunchState.Idle
+                return@launch
+            }
             val result = launcher.start(pairing.orderedHosts, port, pairing.token)
             if (active?.isMac(pairing.fingerprint) != true) return@launch
             if (result.ok) {
@@ -152,6 +168,19 @@ class RemoteConnection(
                 _launch.value = LaunchState.Failed(pairing.macName, result)
             }
         }
+    }
+
+    /** The user doesn't want Mindmill started on the Mac now: a plain disconnected state, still checking quietly. */
+    fun declineStart() {
+        declined = true
+        (state.value as? ConnectionState.MacClosed)?.let { _state.value = it.copy(declined = true) }
+    }
+
+    /** Connect now, for when Mindmill was opened on the Mac by hand: the try shows itself. */
+    fun connectNow() {
+        machine?.reset()
+        loud = true
+        retryNow()
     }
 
     fun dismissLaunch() {
@@ -227,6 +256,7 @@ class RemoteConnection(
         _lastHello.value = null
         _switching.value = null
         _launch.value = LaunchState.Idle
+        declined = false
         val next = active
         _state.value = next?.let { ConnectionState.Connecting(it.macName, null, 0, false) } ?: ConnectionState.NotPaired
         if (next != null) start()
@@ -278,12 +308,15 @@ class RemoteConnection(
         while (coroutineContext.isActive) {
             val pairing = pairings.value.find(initial.fingerprint) ?: initial
             val problem: ConnectionProblem
+            val quiet = _state.value is ConnectionState.MacClosed && !loud
+            loud = false
             if (!networkAvailable) {
                 problem = ConnectionProblem(ConnectionProblem.Kind.NO_NETWORK)
             } else {
-                _state.value = m.trying(pairing.lastHost)
+                if (!quiet) _state.value = m.trying(pairing.lastHost)
                 val problems = mutableListOf<ConnectionProblem>()
-                val opened = openFirst(pairing.orderedHosts, pairing.port, pairing.fingerprint, problems) { host -> _state.value = m.trying(host) }
+                val opened = openFirst(pairing.orderedHosts, pairing.port, pairing.fingerprint, problems,
+                    if (quiet) null else ({ host: String -> _state.value = m.trying(host) }))
                 if (opened != null) {
                     val (l, host) = opened
                     try {
@@ -295,6 +328,7 @@ class RemoteConnection(
                         _switching.value = null
                         _launch.value = LaunchState.Idle
                         _lastHello.value = info
+                        declined = false
                         _state.value = m.connected(host, info)
                         l.closed.await()
                         problems += ConnectionProblem(ConnectionProblem.Kind.DROPPED)
@@ -313,6 +347,16 @@ class RemoteConnection(
                     ?: ConnectionProblem(ConnectionProblem.Kind.TIMEOUT)
             }
             closeLink()
+            val launcherPort = pairing.launcherPort
+            val greets = problem.kind != ConnectionProblem.Kind.REFUSED && launcherPort != null && networkAvailable &&
+                !problem.needsUser && launcher.awake(pairing.orderedHosts, launcherPort)
+            if (networkAvailable && mindmillClosed(problem, greets)) {
+                m.reset()
+                _state.value = ConnectionState.MacClosed(pairing.macName, launcherPort != null, declined)
+                val starting = _launch.value is LaunchState.Starting
+                withTimeoutOrNull(if (starting) 2_000 else CLOSED_RECHECK_MS) { wake.receive() }
+                continue
+            }
             val (st, delay) = m.failed(problem, System.currentTimeMillis())
             _state.value = st
             withTimeoutOrNull(delay) { wake.receive() }
@@ -416,6 +460,7 @@ const val PLATFORM = "android"
  * paired with (no certificate trouble), and the Mac said it has a launcher.
  */
 fun canStartMindmill(mac: StoredPairing?, state: ConnectionState): Boolean {
+    if (state is ConnectionState.MacClosed) return mac?.launcherPort != null
     val problem = when (state) {
         is ConnectionState.Unreachable -> state.problem
         is ConnectionState.Reconnecting -> state.problem
@@ -426,6 +471,9 @@ fun canStartMindmill(mac: StoredPairing?, state: ConnectionState): Boolean {
 
 /** How long the phone says Mindmill is restarting on another instance before it shows the plain connection state again. */
 const val SWITCH_PATIENCE_MS = 60_000L
+
+/** How often the phone checks quietly whether Mindmill was opened on a Mac where it is closed. */
+const val CLOSED_RECHECK_MS = 10_000L
 
 /** How long the phone says Mindmill is starting after the launcher said OK. */
 const val START_PATIENCE_MS = 45_000L

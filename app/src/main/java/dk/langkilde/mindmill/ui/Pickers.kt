@@ -54,6 +54,7 @@ fun macStatus(mac: StoredPairing, active: Boolean, conn: ConnectionState): Pair<
     conn is ConnectionState.Connecting -> "Connecting…" to Status.RUNNING
     conn is ConnectionState.Reconnecting -> "Reconnecting…" to Status.RUNNING
     conn is ConnectionState.Unreachable -> "Can't reach it right now" to Status.FAILED
+    conn is ConnectionState.MacClosed -> "Mindmill is closed there" to Status.IDLE
     conn is ConnectionState.Unauthorized -> "Needs pairing again" to Status.NEEDS_YOU
     else -> "Not connected" to Status.IDLE
 }
@@ -125,7 +126,7 @@ fun MacPicker(go: (Screen) -> Unit) {
             HorizontalDivider()
             DropdownMenuItem(
                 text = { Text("Pair another Mac…") }, leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
-                onClick = { open = false; go(Screen.PairMac) },
+                onClick = { open = false; go(Screen.PairMac()) },
             )
             DropdownMenuItem(
                 text = { Text("Manage Macs…") }, leadingIcon = { Icon(Icons.Default.Settings, contentDescription = null) },

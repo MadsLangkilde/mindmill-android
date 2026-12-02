@@ -686,6 +686,7 @@ fun ConnectionScreen(nav: Nav) {
                         is ConnectionState.Connecting -> "Connecting to ${c.macName}" + (c.host?.let { " at $it" } ?: "") + "…"
                         is ConnectionState.Reconnecting -> c.problem.message(c.macName) + " Trying again shortly."
                         is ConnectionState.Unreachable -> c.problem.message(c.macName)
+                        is ConnectionState.MacClosed -> "Mindmill is closed on ${c.macName}."
                         else -> "Not paired."
                     },
                     style = MaterialTheme.typography.bodyLarge,
@@ -698,9 +699,9 @@ fun ConnectionScreen(nav: Nav) {
                     ChipFlow(Modifier.padding(top = 8.dp)) {
                         if (canStart) {
                             StartMindmillButton(c, outlined = false)
-                            OutlinedButton(onClick = { app.connection.retryNow() }) { Text("Retry now") }
+                            OutlinedButton(onClick = { app.connection.connectNow() }) { Text(if (c is ConnectionState.MacClosed) "Connect" else "Retry now") }
                         } else {
-                            Button(onClick = { app.connection.retryNow() }) { Text("Retry now") }
+                            Button(onClick = { app.connection.connectNow() }) { Text(if (c is ConnectionState.MacClosed) "Connect" else "Retry now") }
                         }
                     }
                 } else {
@@ -763,7 +764,7 @@ private fun MacsCard(nav: Nav) {
                 },
             )
         }
-        Button(onClick = { nav.go(Screen.PairMac) }, modifier = Modifier.padding(top = 8.dp)) { Text("Pair another Mac") }
+        Button(onClick = { nav.go(Screen.PairMac()) }, modifier = Modifier.padding(top = 8.dp)) { Text("Pair another Mac") }
     }
     removing?.let { mac ->
         val next = pairings.removed(mac.fingerprint).active?.takeIf { pairings.isActive(mac) }

@@ -46,6 +46,12 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         (application as MindmillApp).connection.onForeground()
+        (application as MindmillApp).appShown()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        (application as MindmillApp).appHidden()
     }
 
     companion object {

@@ -30,7 +30,8 @@ sealed interface Screen {
     @Serializable data class FactoryItem(val factory: String, val workItem: Int, val title: String) : Screen
     @Serializable data object Test : Screen
     @Serializable data object Connection : Screen
-    @Serializable data object PairMac : Screen
+    /** Pairing another Mac; with [fingerprint], one found nearby, so only its code is left to type. */
+    @Serializable data class PairMac(val name: String = "", val hosts: List<String> = emptyList(), val port: Int = 0, val fingerprint: String = "") : Screen
     @Serializable data object Projects : Screen
     @Serializable data class ProjectEditor(val id: String?) : Screen
     /** The Mac's Mindmill instances: knowledge bases of their own, one open at a time. */

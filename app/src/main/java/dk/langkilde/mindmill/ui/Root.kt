@@ -113,6 +113,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import dk.langkilde.mindmill.Notice
 import dk.langkilde.mindmill.R
 import dk.langkilde.mindmill.remote.ConnectionState
+import dk.langkilde.mindmill.remote.PairingInvite
 import dk.langkilde.mindmill.remote.LaunchState
 import dk.langkilde.mindmill.remote.canStartMindmill
 import dk.langkilde.mindmill.remote.macName
@@ -468,7 +469,7 @@ fun Screen.title(): String = when (this) {
     is Screen.FactoryItem -> "#$workItem"
     Screen.Test -> "Test"
     Screen.Connection -> "Connection"
-    Screen.PairMac -> "Pair another Mac"
+    is Screen.PairMac -> if (fingerprint.isBlank()) "Pair another Mac" else "Pair with $name"
     Screen.Projects -> "Projects"
     is Screen.ProjectEditor -> if (id == null) "New project" else "Edit project"
     Screen.Instances -> "Instances"
@@ -618,7 +619,7 @@ fun ConnectionBanner(conn: ConnectionState) {
     if (conn is ConnectionState.Connected) return
     when (val l = launch) {
         is LaunchState.Asking -> {
-            ProgressLine("Asking ${l.macName} to start Mindmill…")
+            ProgressLine("Starting Mindmill on ${l.macName}…")
             return
         }
         is LaunchState.Starting -> {
@@ -646,7 +647,42 @@ fun ConnectionBanner(conn: ConnectionState) {
             )
         }
         is ConnectionState.Unreachable -> UnreachableCard(conn)
+        is ConnectionState.MacClosed -> MacClosedCard(conn)
         else -> Unit
+    }
+}
+
+/**
+ * Mindmill is closed on the Mac: not an error. First it asks whether to start it there; after "Not now" it is a plain
+ * disconnected state, with starting it and connecting (for when it was opened by hand) still at hand.
+ */
+@Composable
+fun MacClosedCard(conn: ConnectionState.MacClosed, modifier: Modifier = Modifier) {
+    val app = LocalApp.current
+    val launch by app.connection.launch.collectAsState()
+    val asking = launch is LaunchState.Asking
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RoundedCornerShape(12.dp), modifier = modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Column(Modifier.padding(14.dp)) {
+            Text(
+                if (conn.declined || !conn.canStart) "Not connected to ${conn.macName}" else "Mindmill is closed on ${conn.macName}",
+                style = MaterialTheme.typography.titleSmall,
+            )
+            Text(
+                when {
+                    !conn.canStart -> "Mindmill isn't running there. Open it on ${conn.macName}, and the phone connects by itself."
+                    conn.declined -> "Mindmill is closed there. Start it from here, or open it on ${conn.macName} and the phone connects by itself."
+                    else -> "Start it on ${conn.macName} from here?"
+                },
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 2.dp),
+            )
+            ChipFlow(Modifier.padding(top = 10.dp)) {
+                if (conn.canStart) {
+                    Button(enabled = !asking, onClick = { app.connection.startMac() }) { Text(if (asking) "Starting…" else "Start Mindmill") }
+                    if (!conn.declined) OutlinedButton(enabled = !asking, onClick = { app.connection.declineStart() }) { Text("Not now") }
+                }
+                if (conn.declined || !conn.canStart) OutlinedButton(onClick = { app.connection.connectNow() }) { Text("Connect") }
+            }
+        }
     }
 }
 
@@ -735,7 +771,8 @@ private fun ScreenContent(nav: Nav, screen: Screen) {
         is Screen.FactoryItem -> FactoryItemScreen(nav, s.factory, s.workItem)
         Screen.Test -> TestScreen(nav)
         Screen.Connection -> ConnectionScreen(nav)
-        Screen.PairMac -> PairingScreen(reason = null, embedded = true, onPaired = { nav.back() })
+        is Screen.PairMac -> PairingScreen(reason = null, embedded = true, onPaired = { nav.back() },
+            start = s.fingerprint.takeIf { it.isNotBlank() }?.let { PairingInvite(s.hosts, s.port, it, "", s.name) })
         Screen.Projects -> ProjectsScreen(nav)
         is Screen.ProjectEditor -> ProjectEditorScreen(nav, s.id)
         Screen.Instances -> InstancesScreen()

@@ -425,6 +425,8 @@ fun WaitingForMac(onRetry: () -> Unit) {
     val conn by app.connection.state.collectAsState()
     val name = conn.macName ?: "your Mac"
     when (conn) {
+        is ConnectionState.MacClosed -> Text("This shows once Mindmill runs on $name.", style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 12.dp))
         is ConnectionState.Unreachable, is ConnectionState.Reconnecting -> Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
             Text("This shows once Mindmill reaches $name.", style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
