@@ -473,6 +473,7 @@ fun Screen.title(): String = when (this) {
     Screen.Projects -> "Projects"
     is Screen.ProjectEditor -> if (id == null) "New project" else "Edit project"
     Screen.Instances -> "Instances"
+    is Screen.Diagram -> title
     is Screen.OtherMindmills -> "Other Mindmills"
     is Screen.GuestMindmill -> "Mindmill"
     is Screen.GuestFactory -> name
@@ -797,6 +798,7 @@ private fun ScreenContent(nav: Nav, screen: Screen) {
         is Screen.SkillsTools -> SkillsToolsScreen(nav, s.tab)
         is Screen.SkillEditor -> SkillEditorScreen(nav, s.name, s.location, s.scope)
         is Screen.SharingDefaults -> SharingDefaultsScreen(s.scope)
+        is Screen.Diagram -> DiagramScreen(s.source)
         is Screen.OtherMindmills -> OtherMindmillsScreen(nav, s.invite)
         is Screen.GuestMindmill -> GuestMindmillScreen(nav, s.id)
         is Screen.GuestFactory -> GuestFactoryScreen(nav, s.mindmill, s.factory)

@@ -149,11 +149,9 @@ fun EntryScreen(nav: Nav, id: String) {
             (sharingNow ?: Sharing.parse(doc.obj("sharing")))?.let { s -> SharingRow(id, s) { sharingNow = it } }
             if (note) NoteActions(nav, id, heading, fm.fm("status").ifBlank { null }, onChanged = retry)
             OutlinedButton(onClick = { editing = true }, modifier = Modifier.padding(top = 4.dp)) { Text("Edit") }
-            androidx.compose.foundation.text.selection.SelectionContainer {
-                Text(markdownish(doc.string("body").orEmpty()),
-                    style = if (note) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(vertical = 12.dp))
-            }
+            MarkdownWithDiagrams(doc.string("body").orEmpty(), heading, nav,
+                style = if (note) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(vertical = 8.dp))
             SuggestionCards(Suggestion.list(doc), onChanged = retry,
                 title = if (note) "Where its parts could go" else "Suggested from this")
             val linked = doc.obj("extra")?.let { EntrySummary.list(it, "linked") }.orEmpty()

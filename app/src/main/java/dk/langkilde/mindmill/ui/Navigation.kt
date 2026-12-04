@@ -69,6 +69,8 @@ sealed interface Screen {
     @Serializable data class GuestFactory(val mindmill: String, val factory: String, val name: String) : Screen
     /** On the phone's Mac: who may connect from other Mindmills, and join requests. */
     @Serializable data object Network : Screen
+    /** A Mermaid diagram on the whole screen, to zoom. */
+    @Serializable data class Diagram(val title: String, val source: String) : Screen
     /** On the phone's Mac: who else may see and use a factory. */
     @Serializable data class FactorySharing(val id: String, val name: String) : Screen
 }
