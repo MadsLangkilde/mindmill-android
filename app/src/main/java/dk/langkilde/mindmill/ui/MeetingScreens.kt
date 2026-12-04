@@ -1,5 +1,6 @@
 package dk.langkilde.mindmill.ui
 
+import androidx.compose.foundation.layout.PaddingValues
 import android.Manifest
 import android.app.Activity
 import android.media.projection.MediaProjectionManager
@@ -49,11 +50,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import dk.langkilde.mindmill.meeting.MeetingReview
+import dk.langkilde.mindmill.meeting.MeetingTranscriptLine
 import dk.langkilde.mindmill.meeting.ScreenCaptureService
 import dk.langkilde.mindmill.remote.RemoteException
 import dk.langkilde.mindmill.remote.jsonOf
 import dk.langkilde.mindmill.remote.string
-import dk.langkilde.mindmill.remote.strings
 import dk.langkilde.mindmill.remote.text
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
@@ -197,10 +199,10 @@ fun MacMeetingScreen(nav: Nav) {
                         }
                     }
                     if (stage == "review") {
-                        Text("The summary and proposals are ready to review. File it to save the ticked proposals and the summary.",
+                        Text("The Mac's suggestions are ready. Accept, edit or reject each; only what you accept is filed.",
                             style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 6.dp))
                         ChipFlow(Modifier.padding(top = 6.dp)) {
-                            Button(enabled = !busy, onClick = { act("meeting.mac.file", jsonOf("meeting" to meeting)) }) { Text("File it") }
+                            Button(onClick = { nav.go(Screen.MeetingDetail(meeting, live.string("title") ?: "Meeting")) }) { Text("Review") }
                         }
                     }
                     ChipFlow(Modifier.padding(top = 6.dp)) {
@@ -291,7 +293,7 @@ fun MeetingDetailScreen(id: String, title: String) {
             app.rpc.call("entry.get", jsonOf("id" to id)) to true
         }
     }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
         val pair = state.value
         val o: JsonObject? = pair?.first
         Text(o?.string("title") ?: title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(vertical = 6.dp))
@@ -303,26 +305,19 @@ fun MeetingDetailScreen(id: String, title: String) {
         }
         when (o.string("state")) {
             "live" -> NoticeBar("This meeting is live.")
-            "summarising" -> NoticeBar("The Mac is writing the summary. It shows here when it's ready.")
+            "summarising" -> NoticeBar("The Mac is writing its suggestions. They show here to review when they're ready.")
             else -> Unit
         }
         o.string("summary")?.takeIf { it.isNotBlank() }?.let {
             SectionTitle("Summary")
-            Text(it, style = MaterialTheme.typography.bodyMedium)
+            Text(markdownish(it), style = MaterialTheme.typography.bodyMedium)
         }
         o.string("notes")?.takeIf { it.isNotBlank() }?.let {
             SectionTitle("Notes")
             Text(it, style = MaterialTheme.typography.bodyMedium)
         }
-        val transcript = o.strings("transcript").ifEmpty {
-            (o["transcript"] as? kotlinx.serialization.json.JsonArray)?.filterIsInstance<JsonObject>()?.map {
-                listOfNotNull(it.string("speaker"), it.string("text")).joinToString(": ")
-            }.orEmpty()
-        }
-        if (transcript.isNotEmpty()) {
-            SectionTitle("Transcript")
-            transcript.forEach { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 2.dp)) }
-        }
+        MeetingReview.parse(o)?.let { review -> MeetingReviewSection(id, review, onChanged = { tick++ }) }
+        TranscriptSection(MeetingTranscriptLine.list(o))
     }
 }
 
@@ -352,7 +347,7 @@ fun LiveMeetingScreen(nav: Nav) {
     val listState = rememberLazyListState()
     LaunchedEffect(ui.lines.size) { if (ui.lines.isNotEmpty()) listState.animateScrollToItem(ui.lines.size) }
 
-    LazyColumn(Modifier.fillMaxSize(), state = listState) {
+    LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = 16.dp)) {
         item {
             ui.notice?.let { NoticeBar(it, Modifier.padding(vertical = 4.dp), error = true, onDismiss = { app.meeting.dismissNotice() }) }
             if (ui.meeting == null) {

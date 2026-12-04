@@ -369,6 +369,7 @@ fun SharingDefaultsScreen(startScope: String?) {
                 Text(
                     "Also make the $kind already there ${if (shared) "shared" else "private"}?" +
                         if (!shared) " That removes them from ${changed?.repo?.let { "the $it repository" } ?: "the repository"}." else "",
+                    Modifier.verticalScroll(rememberScrollState()),
                 )
             },
             confirmButton = {

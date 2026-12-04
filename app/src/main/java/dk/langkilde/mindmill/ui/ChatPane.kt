@@ -27,8 +27,9 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
@@ -275,7 +276,7 @@ private fun ComposerRow(
 @Composable
 private fun SlashList(skills: List<SkillInfo>, onPick: (SkillInfo) -> Unit) {
     val cs = MaterialTheme.colorScheme
-    Surface(color = cs.surfaceContainerHigh, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
+    Surface(color = cs.surfaceContainerHigh, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().padding(top = 4.dp).heightAtMost(0.4f)) {
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 232.dp)) {
             items(skills, key = { it.command }) { s ->
                 Column(
@@ -467,7 +468,19 @@ fun ChatPane(
         if (liveHere) listState.animateScrollToItem((listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
     }
 
+    val keeping = remember(version) { log.session.text("keeping") }
+
     Column(modifier.fillMaxSize()) {
+        KeepSessionBar(keeping) { k ->
+            scope.launch {
+                try {
+                    app.call("session.keeping", jsonOf("id" to id, "keeping" to k))
+                    fetch()
+                } catch (e: Exception) {
+                    app.done(e.userMessage(), error = true)
+                }
+            }
+        }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             item(key = "head") { Column(Modifier.fillMaxWidth()) { header(session) } }
             if (!loaded) item(key = "loading") { SkeletonRows(3) }
@@ -558,7 +571,8 @@ private fun StepsRow(steps: ChatRow.Steps, running: Boolean) {
         Column {
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                    .clickable(onClickLabel = if (open) "Hide the steps" else "Show the steps") { open = !open }
+                    .semantics { stateDescription = if (open) "Expanded" else "Collapsed" }
+                    .clickable(onClickLabel = if (open) "Hide the steps" else "Show the steps", role = Role.Button) { open = !open }
                     .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -568,7 +582,7 @@ private fun StepsRow(steps: ChatRow.Steps, running: Boolean) {
                     Text(if (running) "Working… · $count" else count, style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
                     if (!open) Text(steps.latest, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                Icon(if (open) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = null, tint = cs.onSurfaceVariant)
+                FoldChevron(open, tint = cs.onSurfaceVariant)
             }
             if (open) {
                 Column(Modifier.padding(start = 38.dp, end = 12.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {

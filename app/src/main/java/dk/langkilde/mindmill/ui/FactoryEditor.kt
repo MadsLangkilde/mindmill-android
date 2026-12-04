@@ -323,7 +323,7 @@ private fun DeliveryRow(o: FactoryDelivery, selected: Boolean, onPick: () -> Uni
 private fun AskWording(id: String, title: String, d: FactoryDraft, onChange: (FactoryDraft) -> Unit) {
     var open by remember(id) { mutableStateOf(false) }
     val current = d.askTexts[id].orEmpty()
-    TextButton(onClick = { open = !open }) { Text(if (open) "Hide wording" else if (current.isBlank()) "Change what it's told" else "Wording changed: edit") }
+    FoldToggle(if (open) "Hide wording" else if (current.isBlank()) "Change what it's told" else "Wording changed: edit", open, { open = !open })
     if (open) {
         OutlinedTextField(
             current, { onChange(d.withAskText(id, it)) }, label = { Text("What the session is told ($title)") },

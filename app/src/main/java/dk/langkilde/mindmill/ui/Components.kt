@@ -1,6 +1,14 @@
 package dk.langkilde.mindmill.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -57,7 +65,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -279,15 +286,45 @@ fun ClearOnBack(active: Boolean, clear: () -> Unit) {
 fun MoreOptions(label: String = "More options", content: @Composable () -> Unit) {
     var open by rememberSaveable { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth()) {
-        Row(
-            Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
-            Icon(if (open) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = null)
-        }
+        FoldToggle(label, open, { open = !open })
         if (open) content()
     }
+}
+
+/** The chevron of something that folds: down while closed, up while open, turning between the two. */
+@Composable
+fun FoldChevron(open: Boolean, modifier: Modifier = Modifier, tint: Color = LocalContentColor.current) {
+    val turn by animateFloatAsState(if (open) 180f else 0f, label = "chevron")
+    Icon(Icons.Default.ExpandMore, contentDescription = null, tint = tint, modifier = modifier.rotate(turn))
+}
+
+/** A whole header that folds and unfolds what's under it when tapped anywhere, saying so to TalkBack. */
+fun Modifier.foldToggle(open: Boolean, onToggle: () -> Unit): Modifier =
+    semantics { stateDescription = if (open) "Expanded" else "Collapsed" }
+        .clickable(onClickLabel = if (open) "Collapse" else "Expand", role = Role.Button, onClick = onToggle)
+
+/** A full-width line that shows or hides more below it: its label and a chevron, tappable anywhere. */
+@Composable
+fun FoldToggle(label: String, open: Boolean, onToggle: () -> Unit, modifier: Modifier = Modifier) {
+    Row(
+        modifier.fillMaxWidth().heightIn(min = 48.dp).clip(MaterialTheme.shapes.small).foldToggle(open, onToggle).padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
+        FoldChevron(open)
+    }
+}
+
+/**
+ * Never taller than [fraction] of the height the parent offers, so what comes after it in a column keeps its room;
+ * put a scroll after it for what doesn't fit.
+ */
+fun Modifier.heightAtMost(fraction: Float): Modifier = layout { measurable, constraints ->
+    val capped = if (constraints.hasBoundedHeight) {
+        constraints.copy(maxHeight = (constraints.maxHeight * fraction).toInt().coerceAtLeast(constraints.minHeight))
+    } else constraints
+    val placeable = measurable.measure(capped)
+    layout(placeable.width, placeable.height) { placeable.place(0, 0) }
 }
 
 @Composable
@@ -351,7 +388,7 @@ fun ConfirmationDialog() {
     AlertDialog(
         onDismissRequest = { app.confirmations.answer(false) },
         title = { Text("The Mac asks") },
-        text = { Text(question.text) },
+        text = { Text(question.text, Modifier.verticalScroll(rememberScrollState())) },
         confirmButton = { TextButton(onClick = { app.confirmations.answer(true) }) { Text("Confirm") } },
         dismissButton = { TextButton(onClick = { app.confirmations.answer(false) }) { Text("Cancel") } },
     )
@@ -531,7 +568,7 @@ fun ConfirmDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
-        text = { Text(text) },
+        text = { Text(text, Modifier.verticalScroll(rememberScrollState())) },
         confirmButton = {
             TextButton(onClick = { onDismiss(); onConfirm() }) {
                 Text(confirmLabel, color = if (destructive) MaterialTheme.colorScheme.error else Color.Unspecified)

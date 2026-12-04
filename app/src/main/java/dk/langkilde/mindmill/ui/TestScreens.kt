@@ -1,5 +1,6 @@
 package dk.langkilde.mindmill.ui
 
+import androidx.compose.foundation.layout.PaddingValues
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
@@ -74,6 +75,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import dk.langkilde.mindmill.delivery.BuildLabel
 import dk.langkilde.mindmill.delivery.BuildProgress
 import dk.langkilde.mindmill.delivery.Delivery
+import dk.langkilde.mindmill.delivery.DeliveryFix
 import dk.langkilde.mindmill.delivery.InstallStep
 import dk.langkilde.mindmill.delivery.PreviewWebViewClient
 import dk.langkilde.mindmill.remote.BuildLog
@@ -117,7 +119,7 @@ fun TestScreen(nav: Nav) {
         steps.filterValues { it == InstallStep.NeedsPermission }.keys.forEach(app.deliveries::permissionGranted)
     }
     val checking = state.value?.bool("checking") == true
-    val building = starting.isNotEmpty() || deliveries.any { it.isBuilding }
+    val building = starting.isNotEmpty() || deliveries.any { it.isBuilding || it.fix?.underway == true }
     LaunchedEffect(building, checking) {
         while (building || checking) {
             delay(if (checking) 3_000 else 5_000)
@@ -160,7 +162,7 @@ fun TestScreen(nav: Nav) {
                         TargetBuildCard(
                             t, d, d?.let { steps[it.id] }, asking = t.id in starting, askFailed = problems[t.id],
                             review = d?.let { cards.firstOrNull { c -> c.string("delivery") == it.id && app.isForReview(c) } },
-                            from = d?.let(::fromLabel), checking = checking, nav = nav,
+                            from = d?.let(::fromLabel), checking = checking, nav = nav, onChanged = { tick++ },
                         ) { app.requestTestBuild(t, scopeId, TestSources.sessionToBuild(picked, sources.value)) }
                     }
                     if (!checking && buildable.any { it.whyNot != null }) {
@@ -268,7 +270,7 @@ private fun BuildFromPicker(state: Loaded<TestSources>, picked: BuildSource?, on
             }
         }
         Text(
-            "Sessions can work on their own version of the code. Pick whose version to build and test.",
+            "Build the project's own copy, or the version a Build session works on in a copy of its own.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 4.dp),
         )
@@ -299,13 +301,14 @@ private fun SourceItem(label: String, full: String?, selected: Boolean, onClick:
 @Composable
 private fun TargetBuildCard(
     t: TestTarget, latest: Delivery?, step: InstallStep?, asking: Boolean, askFailed: String?, review: JsonObject?, from: String?,
-    checking: Boolean, nav: Nav, onBuild: () -> Unit,
+    checking: Boolean, nav: Nav, onChanged: () -> Unit, onBuild: () -> Unit,
 ) {
     val app = LocalApp.current
     val context = LocalContext.current
     val mac = app.connection.pairedMacName ?: "the Mac"
     val p = BuildProgress.of(t.kind, mac, latest, step, asking, askFailed)
     val blocked = t.whyNot
+    var fixing by rememberSaveable(latest?.id) { mutableStateOf(false) }
     val uninstalled = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         if (r.resultCode == Activity.RESULT_OK) latest?.let(app.deliveries::install)
     }
@@ -348,13 +351,57 @@ private fun TargetBuildCard(
                     latest?.let { d -> TextButton(onClick = { app.deliveries.install(d) }) { Text("Try again") } }
                 }
                 BuildProgress.Next.OPEN -> latest?.let { d -> OpenButtons(d, nav) }
+                BuildProgress.Next.OPEN_SESSION -> latest?.fix?.let { f -> Button(onClick = { nav.go(Screen.SessionChat(f.session, f.title ?: "Session")) }) { Text("Open the session") } }
                 BuildProgress.Next.WAIT, BuildProgress.Next.ALLOW_INSTALLS -> Unit
             }
-            val buildAgain = p.next in setOf(BuildProgress.Next.INSTALL, BuildProgress.Next.UNINSTALL, BuildProgress.Next.OPEN, BuildProgress.Next.ALLOW_INSTALLS)
+            if (p.offerFix && latest != null && !fixing) OutlinedButton(onClick = { fixing = true }) { Text("Have $mac fix it") }
+            val buildAgain = p.next in setOf(BuildProgress.Next.INSTALL, BuildProgress.Next.UNINSTALL, BuildProgress.Next.OPEN, BuildProgress.Next.ALLOW_INSTALLS,
+                BuildProgress.Next.OPEN_SESSION)
             if (buildAgain && blocked == null) TextButton(onClick = onBuild) { Text("Build again") }
             if (latest?.hasLog == true && !latest.isBuilding) TextButton(onClick = { nav.go(Screen.BuildLog(latest.id, latest.title)) }) { Text("Show log") }
+            latest?.fix?.takeIf { p.next != BuildProgress.Next.OPEN_SESSION && (it.pending || it.underway) }?.let { f ->
+                TextButton(onClick = { nav.go(Screen.SessionChat(f.session, f.title ?: "Session")) }) { Text("Open the session") }
+            }
         }
+        if (fixing && latest != null) FixComposer(latest, mac, onDone = { fixing = false; onChanged() })
         review?.let { ReviewBody(it, build = latest) }
+    }
+}
+
+/**
+ * Asking the Mac to fix a build: anything to add, and whether the build's own session goes on (the default) or a new
+ * one starts. The Mac builds it again when the session is done; an APK installs here by itself.
+ */
+@Composable
+private fun FixComposer(d: Delivery, mac: String, onDone: () -> Unit) {
+    val app = LocalApp.current
+    val ui = rememberCoroutineScope()
+    var note by rememberSaveable(d.id) { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    fun ask(newSession: Boolean) {
+        busy = true
+        ui.launch {
+            val asked = app.fixTestBuild(d, note, newSession)
+            busy = false
+            if (asked != null) {
+                note = ""
+                onDone()
+            }
+        }
+    }
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        Text(
+            (if (d.session != null) "Its session on $mac is asked to fix it, with the build's log." else "A new session on $mac is asked to fix it, with the build's log.") +
+                " When it's done, $mac builds it again" + (if (d.kind == "apk") " and it installs here." else " and sends it here."),
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        OutlinedTextField(note, { note = it }, label = { Text("Anything to add (optional)") }, minLines = 2, enabled = !busy,
+            modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+        ChipFlow(Modifier.padding(top = 6.dp)) {
+            Button(enabled = !busy, onClick = { ask(false) }) { Text(if (busy) "Asking $mac…" else "Fix it") }
+            if (d.session != null) OutlinedButton(enabled = !busy, onClick = { ask(true) }) { Text("In a new session") }
+            TextButton(enabled = !busy, onClick = onDone) { Text("Cancel") }
+        }
     }
 }
 
@@ -415,6 +462,13 @@ private fun EarlierBuildRow(d: Delivery, step: InstallStep?, nav: Nav, from: Str
             StatusChip(words, status)
             d.label?.let { InfoChip(it) }
             from?.let { InfoChip(it) }
+            d.fix?.let { f ->
+                InfoChip(when {
+                    f.state == DeliveryFix.State.FIXED -> "Fixed in a later build"
+                    f.state == DeliveryFix.State.FAILED -> "The fix didn't build"
+                    else -> "Being fixed"
+                })
+            }
         }
         (step as? InstallStep.Failed)?.let { Text(it.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
         if (step == InstallStep.NeedsPermission) InstallPermissionGuide(d)
@@ -531,9 +585,7 @@ private fun ReviewBody(card: JsonObject, build: Delivery?) {
         val passed = t.int("passed") ?: 0
         val failed = t.int("failed") ?: 0
         if (passed + failed > 0) {
-            TextButton(onClick = { showLines = !showLines }) {
-                Text("Tests: $passed passed" + if (failed > 0) ", $failed failed" else "")
-            }
+            FoldToggle("Tests: $passed passed" + if (failed > 0) ", $failed failed" else "", showLines, { showLines = !showLines })
             if (showLines) t.strings("lines").forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
         }
     }
@@ -674,7 +726,7 @@ fun ConnectionScreen(nav: Nav) {
     val conn by app.connection.state.collectAsState()
     val settings by app.settings.collectAsState()
     val pairings by app.connection.pairings.collectAsState()
-    LazyColumn(Modifier.fillMaxSize()) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
             MacsCard(nav)
             SectionCard("Your Mac") {

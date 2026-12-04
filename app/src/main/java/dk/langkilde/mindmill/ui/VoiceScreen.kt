@@ -6,7 +6,7 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -25,8 +25,6 @@ import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.HorizontalDivider
@@ -115,21 +113,7 @@ fun VoiceScreen(nav: Nav) {
         val optionsMax = maxHeight * 0.6f
         Column(Modifier.fillMaxSize()) {
             ui.notice?.let { NoticeBar(it, Modifier.padding(vertical = 4.dp), onDismiss = { app.voice.dismissNotice() }) }
-            if (!ui.active) {
-                Button(onClick = ::start, enabled = !ui.starting, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (ui.starting) "Starting…" else "Talk to $brain")
-                }
-                VoiceEngineLine(Modifier.padding(top = 6.dp))
-                Text(
-                    "Talk as you would to a colleague: it can do anything Mindmill on the Mac can. Start speaking while it " +
-                        "answers to interrupt. It keeps going with the screen off.",
-                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 8.dp),
-                )
-                ChipFlow {
-                    OutlinedButton(onClick = { nav.go(Screen.NewSession(Mode.PLAN.id)) }) { Text("Type instead") }
-                    TextButton(onClick = { nav.go(Screen.AllActions()) }) { Text("All actions") }
-                }
-            } else {
+            if (ui.active) {
                 Text("${ui.phase} · ${ui.engineLabel}" + (app.voiceDevice.routedTo?.let { " · $it" } ?: ""),
                     style = MaterialTheme.typography.titleSmall)
                 ChipFlow(Modifier.padding(vertical = 6.dp)) {
@@ -139,7 +123,27 @@ fun VoiceScreen(nav: Nav) {
                     if (ui.paused) OutlinedButton(onClick = { app.voice.resume() }) { Text("Resume") }
                 }
             }
-            LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            LazyColumn(
+                Modifier.weight(1f).fillMaxWidth(), state = listState, verticalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(bottom = 8.dp),
+            ) {
+                if (!ui.active) item(key = "start") {
+                    Column(Modifier.fillMaxWidth()) {
+                        Button(onClick = ::start, enabled = !ui.starting, modifier = Modifier.fillMaxWidth()) {
+                            Text(if (ui.starting) "Starting…" else "Talk to $brain")
+                        }
+                        VoiceEngineLine(Modifier.padding(top = 6.dp))
+                        Text(
+                            "Talk as you would to a colleague: it can do anything Mindmill on the Mac can. Start speaking while it " +
+                                "answers to interrupt. It keeps going with the screen off.",
+                            style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 8.dp),
+                        )
+                        ChipFlow {
+                            OutlinedButton(onClick = { nav.go(Screen.NewSession(Mode.PLAN.id)) }) { Text("Type instead") }
+                            TextButton(onClick = { nav.go(Screen.AllActions()) }) { Text("All actions") }
+                        }
+                    }
+                }
                 if (ui.bubbles.isEmpty() && ui.partial.isBlank()) {
                     item { ListEmptyState(if (ui.active) "Listening. Say something." else "No conversation yet.") }
                 }
@@ -177,7 +181,7 @@ private fun VoiceCard(card: VoiceActionCard, nav: Nav) {
             Text(card.speech, style = MaterialTheme.typography.bodyMedium)
             if (card.data != null && card.status != "needs_confirmation") {
                 var open by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(false) }
-                TextButton(onClick = { open = !open }) { Text(if (open) "Hide details" else "Show details") }
+                FoldToggle(if (open) "Hide details" else "Show details", open, { open = !open })
                 if (open) DataBlocksView(card.data, nav, maxRows = 20)
             }
             if (card.status == "needs_confirmation" && card.token != null) {
@@ -319,7 +323,7 @@ fun VoiceApiSection(modifier: Modifier = Modifier) {
             }
             providers.available.forEach { panel(it) }
             if (providers.later.isNotEmpty()) {
-                TextButton(onClick = { showLater = !showLater }) { Text(if (showLater) "Fewer providers" else "More providers") }
+                FoldToggle(if (showLater) "Fewer providers" else "More providers", showLater, { showLater = !showLater })
                 if (showLater) {
                     Text("Listed for later: Mindmill can't talk through these yet.", style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -362,7 +366,7 @@ private fun ProviderPanel(
     var open by remember(p.id) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth()) {
         Row(
-            Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).clickable { open = !open }.padding(vertical = 8.dp, horizontal = 4.dp),
+            Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).foldToggle(open) { open = !open }.padding(vertical = 8.dp, horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
@@ -381,7 +385,7 @@ private fun ProviderPanel(
                     }
                 }
             }
-            Icon(if (open) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = if (open) "Close ${p.name}" else "Open ${p.name}")
+            FoldChevron(open)
         }
         if (open) {
             Column(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 8.dp)) {

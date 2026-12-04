@@ -4,6 +4,7 @@ import dk.langkilde.mindmill.delivery.BuildProgress.Headline
 import dk.langkilde.mindmill.delivery.BuildProgress.Next
 import dk.langkilde.mindmill.delivery.BuildProgress.State
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -75,5 +76,35 @@ class BuildProgressTest {
         assertEquals("new", BuildProgress.latest("android", listOf(old, other, new))?.id)
         assertEquals("a", BuildProgress.latest("android", listOf(built.copy(id = "a"), built.copy(id = "b")))?.id)
         assertEquals(null, BuildProgress.latest("ios", listOf(old)))
+    }
+
+    @Test
+    fun aBrokenBuildOffersAFixAndShowsItGoingOnUntilTheFixedVersionComes() {
+        val failed = built.copy(state = "failed", message = "The build failed. Foo.kt:3:1: Unresolved reference: bar")
+        assertTrue(of(failed).offerFix)
+        assertTrue(of(built.copy(message = "The phone has a newer version.")).offerFix)
+        assertFalse("uninstalling is the user's own fix", of(built, InstallStep.Failed("Signed with another key.", uninstall = "dk.x")).offerFix)
+        assertFalse(of(built).offerFix)
+
+        val working = of(failed.copy(fix = DeliveryFix("s1", "Fix the App build", DeliveryFix.State.WORKING)))
+        assertEquals(Headline.FIXING to Next.WAIT, working.headline to working.next)
+        assertEquals(listOf(State.FAILED, State.ACTIVE, State.TODO, State.TODO, State.TODO), working.states())
+        assertEquals("“Fix the App build” is working on it.", working.steps[1].detail)
+        assertFalse(working.offerFix)
+
+        val asks = of(failed.copy(fix = DeliveryFix("s1", null, DeliveryFix.State.NEEDS_YOU)))
+        assertEquals(Headline.FIX_WAITS to Next.OPEN_SESSION, asks.headline to asks.next)
+        assertEquals(Next.OPEN_SESSION, of(failed.copy(fix = DeliveryFix("s1", null, DeliveryFix.State.STOPPED))).next)
+
+        val install = of(built.copy(message = "Newer version on the phone.", fix = DeliveryFix("s1", null, DeliveryFix.State.WORKING)))
+        assertEquals(listOf(State.DONE, State.FAILED, State.ACTIVE, State.TODO, State.TODO, State.TODO), install.states())
+
+        val rebuilding = of(built.copy(id = "d2", state = "building", fixes = "d1", step = "Building the APK…"))
+        assertEquals("Build the fixed version on Mac", rebuilding.steps[0].title)
+        assertEquals("Building the APK…", rebuilding.steps[0].detail)
+
+        val fixedThenFailed = of(failed.copy(fix = DeliveryFix("s1", null, DeliveryFix.State.FAILED, next = "d9")))
+        assertEquals(Headline.BUILD_FAILED, fixedThenFailed.headline)
+        assertTrue(fixedThenFailed.offerFix)
     }
 }

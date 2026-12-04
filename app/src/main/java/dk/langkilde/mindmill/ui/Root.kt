@@ -11,7 +11,11 @@ import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.PermanentDrawerSheet
 import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material.icons.filled.Build
+import dk.langkilde.mindmill.delivery.Delivery
+import dk.langkilde.mindmill.remote.BuildSource
 import dk.langkilde.mindmill.remote.TestTarget
+import dk.langkilde.mindmill.remote.objects
 import dk.langkilde.mindmill.remote.string
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
@@ -233,7 +237,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.MainColumn(
 ) {
     val nav = remember(navigator) { Nav(navigator) }
     TopBar(navigator, openDrawer)
-    Column(Modifier.padding(horizontal = 16.dp)) {
+    Column(Modifier.padding(horizontal = 16.dp).heightAtMost(0.45f).verticalScroll(rememberScrollState())) {
         ConnectionBanner(conn)
         LimitBanner()
         AppNotice(nav)
@@ -329,7 +333,7 @@ private fun SessionMenu(s: Screen.SessionChat, go: (Screen) -> Unit) {
         IconButton(onClick = { open = true }) { Icon(Icons.Default.MoreVert, contentDescription = "Session options") }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }, modifier = Modifier.widthIn(max = 320.dp)) {
             if (build && open) {
-                TestMenuItems(s.id, sessionScope, close = { open = false }, go = go)
+                TestMenuItems(s.id, session.string("title") ?: s.title, sessionScope, close = { open = false }, go = go)
                 HorizontalDivider()
             }
             DropdownMenuItem(
@@ -344,14 +348,24 @@ private fun SessionMenu(s: Screen.SessionChat, go: (Screen) -> Unit) {
     }
 }
 
-/** Test, in a Build session's menu: one "Deliver …" per target of the session's project, or why it can't. */
+/**
+ * Test, in a Build session's menu: one "Deliver …" per target of the session's project, or why it can't; having the
+ * session fix its last build when that went wrong; and Test, set to build this session's version.
+ */
 @Composable
-private fun TestMenuItems(session: String, scopeId: String?, close: () -> Unit, go: (Screen) -> Unit) {
+private fun TestMenuItems(session: String, title: String, scopeId: String?, close: () -> Unit, go: (Screen) -> Unit) {
     val app = LocalApp.current
-    val (status, retry) = rememberLoad(session, scopeId) {
-        TestTarget.list(app.call("test.status", jsonOf("scope" to scopeId)))
+    val ui = rememberCoroutineScope()
+    val (loaded, retry) = rememberLoad(session, scopeId) { app.call("test.status", jsonOf("scope" to scopeId)) }
+    val status = Loaded(loaded.value?.let(TestTarget::list), loaded.loading, loaded.error, loaded.waiting, loaded.pulled)
+    val broken = loaded.value.objects("deliveries").mapNotNull(Delivery::parse).filter { it.session == session }
+        .maxByOrNull { it.created ?: Double.NEGATIVE_INFINITY }
+        ?.takeIf { it.wentWrong && it.fix?.pending != true && it.fix?.underway != true }
+    val openTest = {
+        close()
+        app.buildFrom.pick(scopeId, BuildSource(session, title))
+        go(Screen.Test)
     }
-    val openTest = { close(); go(Screen.Test) }
     Text("Test", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary,
         modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp).semantics { heading() })
     val targets = status.value
@@ -381,6 +395,16 @@ private fun TestMenuItems(session: String, scopeId: String?, close: () -> Unit, 
                 },
             )
         }
+    }
+    broken?.let { d ->
+        DropdownMenuItem(
+            text = { MenuText("Fix the failed build", "${d.label ?: d.title}: this session fixes it, then the Mac builds it again.") },
+            leadingIcon = { Icon(Icons.Default.Build, contentDescription = null) },
+            onClick = {
+                close()
+                ui.launch { app.fixTestBuild(d, null, newSession = false) }
+            },
+        )
     }
     if (!targets.isNullOrEmpty()) {
         DropdownMenuItem(text = { Text("Open Test") }, onClick = openTest)
@@ -725,12 +749,18 @@ private fun UnreachableCard(conn: ConnectionState.Unreachable) {
         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
     ) {
         Column(Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(MaterialTheme.shapes.small).foldToggle(open) { open = !open }
+                    .padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
                     "Can't reach ${conn.macName}", style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = { open = !open }) { Text(if (open) "Less" else "Why?") }
+                Text(if (open) "Less" else "Why?", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(horizontal = 6.dp))
+                FoldChevron(open, tint = MaterialTheme.colorScheme.onErrorContainer)
             }
             Text(conn.problem.message(conn.macName), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onErrorContainer)
             if (open) {

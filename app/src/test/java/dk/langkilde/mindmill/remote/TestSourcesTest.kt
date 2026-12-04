@@ -32,7 +32,7 @@ class TestSourcesTest {
         assertTrue(sources.supported)
         val bare = TestSources.parse(parseJsonObject("""{"local": {"branch": null}, "sessions": []}""")!!)
         assertNull(bare.localBranch)
-        assertEquals("This Mac's version", bare.localLabel)
+        assertEquals("The project's own copy", bare.localLabel)
         assertTrue(bare.sessions.isEmpty())
     }
 
@@ -52,11 +52,11 @@ class TestSourcesTest {
         assertEquals("“Short” (short)", short.label)
         assertFalse(short.isShortened)
 
-        assertEquals("This Mac's version (main)", sources.localLabel)
+        assertEquals("The project's own copy (main)", sources.localLabel)
         assertFalse(sources.isLocalShortened)
         val longBranch = TestSources("release/2026-11/the-big-winter-update", emptyList())
-        assertEquals("This Mac's version (release/2026-11/the-big-winte…)", longBranch.localLabel)
-        assertEquals("This Mac's version, on release/2026-11/the-big-winter-update", longBranch.localFullLabel)
+        assertEquals("The project's own copy (release/2026-11/the-big-winte…)", longBranch.localLabel)
+        assertEquals("The project's own copy, on release/2026-11/the-big-winter-update", longBranch.localFullLabel)
         assertTrue(longBranch.isLocalShortened)
         assertEquals("x", BuildSource.lastPart("a/b/x"))
         assertEquals("plain", BuildSource.lastPart("plain"))
@@ -163,5 +163,13 @@ class TestSourcesTest {
         assertTrue(RemoteException("unavailable", "").isMissingOnMac)
         assertFalse(RemoteException("failed", "").isMissingOnMac)
         assertFalse(RemoteException("not_found", "").isMissingOnMac)
+    }
+
+    @Test
+    fun aFixAskedForNamesItsSession() {
+        val asked = FixAsked.parse(parseJsonObject("""{"session": "s9", "title": "Fix the App build", "continued": false, "speech": "Started it."}""")!!)
+        assertEquals(FixAsked("s9", "Fix the App build", false, "Started it."), asked)
+        assertTrue(FixAsked.parse(parseJsonObject("""{"session": "s1", "continued": true}""")!!)!!.speech.contains("the session"))
+        assertNull(FixAsked.parse(parseJsonObject("""{"speech": "x"}""")!!))
     }
 }

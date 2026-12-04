@@ -34,7 +34,9 @@ import dk.langkilde.mindmill.remote.TestSources
 import dk.langkilde.mindmill.remote.TestTarget
 import dk.langkilde.mindmill.remote.Usage
 import dk.langkilde.mindmill.remote.bool
+import dk.langkilde.mindmill.remote.FixAsked
 import dk.langkilde.mindmill.remote.deliverTest
+import dk.langkilde.mindmill.remote.fixBuild
 import dk.langkilde.mindmill.remote.jsonOf
 import dk.langkilde.mindmill.remote.MindmillLink
 import dk.langkilde.mindmill.remote.PairOfferListener
@@ -531,6 +533,24 @@ class MindmillApp : Application() {
                 bumpRefresh()
             }
         }
+    }
+
+    /**
+     * Asks the Mac to have a session fix [d] (`test.fix`), which then builds it again; an APK's fixed version installs
+     * here as soon as it is built. Null when asking failed, which [done] already said.
+     */
+    suspend fun fixTestBuild(d: Delivery, note: String?, newSession: Boolean): FixAsked? = try {
+        fixBuild(d.id, note, newSession) { m, p -> call(m, p, 60_000) }.also { asked ->
+            if (asked != null && d.kind == "apk") deliveries.installFixOf(d.id)
+            done(asked?.speech ?: "Asked ${connection.pairedMacName ?: "the Mac"} to fix it.")
+            bumpRefresh()
+        }
+    } catch (e: RemoteException) {
+        done(if (e.isMissingOnMac) FixAsked.UPDATE_MAC else e.userMessage(), error = true)
+        null
+    } catch (e: Exception) {
+        done(e.userMessage(), error = true)
+        null
     }
 
     private val _usage = MutableStateFlow<Usage?>(null)

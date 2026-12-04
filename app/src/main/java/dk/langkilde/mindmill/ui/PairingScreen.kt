@@ -143,7 +143,7 @@ fun PairingScreen(reason: String?, embedded: Boolean = false, onPaired: () -> Un
 
     Column(
         Modifier.fillMaxSize().let { if (embedded) it else it.safeDrawingPadding().padding(horizontal = 16.dp) }
-            .verticalScroll(rememberScrollState()),
+            .verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
     ) {
         if (!embedded) ScreenTitle("Pair with your Mac")
         reason?.let { NoticeBar(it, error = true, modifier = Modifier.padding(bottom = 8.dp)) }

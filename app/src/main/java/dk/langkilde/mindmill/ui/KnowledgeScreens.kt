@@ -133,7 +133,7 @@ fun EntryScreen(nav: Nav, id: String) {
     var sharingNow by remember(doc) { mutableStateOf<Sharing?>(null) }
     val note = EntryIds.section(id) == "notes"
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
         LoadStatus(state, retry, skeletonRows = 6)
         if (doc == null) return@Column
         if (!editing) {

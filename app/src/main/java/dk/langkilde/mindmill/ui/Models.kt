@@ -108,6 +108,8 @@ data class SessionInfo(
     val resumesAt: Double? = null,
     /** Where a Build session's code is, once the Mac looked: in main, a pull request, only a branch. */
     val landing: FactoryBoard.Landing? = null,
+    /** What became of a Build session's pull request once it merged or closed, and whether it offers to archive. */
+    val prOutcome: dk.langkilde.mindmill.remote.PROutcome? = null,
 ) {
     /** "Limit · carries on 14:32", for a session a usage limit stopped. */
     fun limitText(now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()): String? =
@@ -142,6 +144,7 @@ data class SessionInfo(
             limitStopped = o.bool("limitStopped") == true,
             resumesAt = o.double("resumesAt"),
             landing = o.obj("landing")?.let(FactoryBoard.Landing::parse)?.takeIf { it.title.isNotBlank() },
+            prOutcome = dk.langkilde.mindmill.remote.PROutcome.parse(o.obj("prOutcome")),
         )
     }
 }

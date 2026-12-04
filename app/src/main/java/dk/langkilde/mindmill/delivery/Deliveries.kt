@@ -19,6 +19,7 @@ import dk.langkilde.mindmill.remote.double
 import dk.langkilde.mindmill.remote.int
 import dk.langkilde.mindmill.remote.jsonOf
 import dk.langkilde.mindmill.remote.long
+import dk.langkilde.mindmill.remote.obj
 import dk.langkilde.mindmill.remote.string
 import dk.langkilde.mindmill.remote.text
 import dk.langkilde.mindmill.remote.userMessage
@@ -57,6 +58,12 @@ data class Delivery(
     val created: Double? = null,
     /** Which build of its target it is: 1, 2, 3…; null from a Mac that doesn't count them. */
     val number: Int? = null,
+    /** What the Mac is doing now, while it builds ("Building the APK…"). */
+    val step: String? = null,
+    /** A session asked to fix this build, and how that goes. */
+    val fix: DeliveryFix? = null,
+    /** The build this one is the fixed version of. */
+    val fixes: String? = null,
 ) {
     /** "Build 12 · today 14:32": tells this build from the others of its target. */
     val label: String? get() = BuildLabel.of(number, created)
@@ -64,6 +71,9 @@ data class Delivery(
     val isBuilding get() = state == "building"
     val hasFailed get() = state == "failed"
     val canInstall get() = kind == "apk" && !isBuilding && !hasFailed
+
+    /** The build failed, or the Mac heard this phone couldn't install it: something a session can fix. */
+    val wentWrong get() = hasFailed || (kind == "apk" && state == "sent" && message != null)
 
     companion object {
         /** A delivery this phone can use; null for one meant for another platform (an iPhone's build, TestFlight). */
@@ -76,12 +86,59 @@ data class Delivery(
                 state = o.string("state"), message = o.string("message"),
                 hasLog = o.bool("hasLog") == true, session = o.text("session")?.takeIf { it.isNotBlank() },
                 created = o.double("created"), number = o.int("number")?.takeIf { it > 0 },
+                step = o.string("step")?.takeIf { it.isNotBlank() }, fix = o.obj("fix")?.let(DeliveryFix::parse),
+                fixes = o.text("fixes")?.takeIf { it.isNotBlank() },
             )
         }
+
+        /**
+         * The fixed versions of builds this phone asked to have fixed ([asked]) that are ready to install here, and
+         * aren't being installed or installed yet ([started]).
+         */
+        fun fixedToInstall(list: List<Delivery>, asked: Set<String>, started: Set<String>): List<Delivery> =
+            list.filter { it.fixes in asked && it.canInstall && it.state != "installed" && it.id !in started }
 
         /** True unless the Mac says it's for another platform, or it's a TestFlight build. */
         fun isForAndroid(o: JsonObject): Boolean =
             o.string("kind") != "testflight" && o.string("platform").let { it == null || it == dk.langkilde.mindmill.remote.PLATFORM }
+    }
+}
+
+/** `fix` on a delivery: the session asked to fix it ([title]), and how that goes. */
+data class DeliveryFix(val session: String, val title: String?, val state: State, val next: String? = null) {
+    enum class State {
+        /** The session is on it. */
+        WORKING,
+        /** It asks the user something first. */
+        NEEDS_YOU,
+        /** It stopped before it finished. */
+        STOPPED,
+        /** The fixed version is building. */
+        BUILDING,
+        FIXED,
+        /** The fixed version failed too. */
+        FAILED,
+    }
+
+    /** No fixed version yet: the session works on it, waits for the user, or stopped. */
+    val pending get() = state == State.WORKING || state == State.NEEDS_YOU || state == State.STOPPED
+
+    /** The Test screen keeps looking while this goes on by itself. */
+    val underway get() = state == State.WORKING || state == State.BUILDING
+
+    companion object {
+        fun parse(o: JsonObject): DeliveryFix? {
+            val session = o.text("session")?.takeIf { it.isNotBlank() } ?: return null
+            val state = when (o.string("state")) {
+                "needsYou" -> State.NEEDS_YOU
+                "stopped" -> State.STOPPED
+                "building" -> State.BUILDING
+                "fixed" -> State.FIXED
+                "failed" -> State.FAILED
+                else -> State.WORKING
+            }
+            return DeliveryFix(session, o.string("title")?.takeIf { it.isNotBlank() }, state, o.text("next")?.takeIf { it.isNotBlank() })
+        }
     }
 }
 
@@ -144,6 +201,8 @@ class Deliveries(private val context: Context, private val rpc: RpcChannel, priv
                 session = d.session ?: was?.session,
                 hasLog = d.hasLog || was?.hasLog == true,
                 state = d.state ?: was?.state?.takeIf { it != "building" },
+                fix = d.fix ?: was?.fix,
+                fixes = d.fixes ?: was?.fixes,
             )
             listOf(now) + old.filter { it.id != d.id }
         }
@@ -151,6 +210,13 @@ class Deliveries(private val context: Context, private val rpc: RpcChannel, priv
     }
 
     private val pending = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val fixesAsked = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    /** This phone asked the Mac to fix [id]: its fixed version installs as soon as the Mac lists it as built. */
+    fun installFixOf(id: String) {
+        fixesAsked += id
+        installPending()
+    }
 
     /** A build this phone asked for: it installs as soon as the Mac lists it as built. */
     fun installWhenReady(id: String) {
@@ -165,6 +231,10 @@ class Deliveries(private val context: Context, private val rpc: RpcChannel, priv
             if (_steps.value[d.id] == null) install(d)
         }
         _list.value.filter { it.id in pending && it.hasFailed }.forEach { pending -= it.id }
+        Delivery.fixedToInstall(_list.value, fixesAsked.toSet(), _steps.value.keys).forEach { d ->
+            d.fixes?.let { fixesAsked -= it }
+            install(d)
+        }
     }
 
     /** Another Mac is active: its builds and previews aren't this one's. */
@@ -172,6 +242,7 @@ class Deliveries(private val context: Context, private val rpc: RpcChannel, priv
         _list.value = emptyList()
         _steps.value = emptyMap()
         pending.clear()
+        fixesAsked.clear()
     }
 
     fun install(d: Delivery) {

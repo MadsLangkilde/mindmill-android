@@ -10,8 +10,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Archive
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -121,11 +122,14 @@ fun SessionsScreen(nav: Nav, mode: Mode) {
 @Composable
 private fun FoldedHeader(text: String, open: Boolean, what: String, onToggle: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(top = 12.dp, bottom = 4.dp),
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(top = 8.dp)
+            .semantics { stateDescription = if (open) "Expanded" else "Collapsed" }
+            .clickable(onClickLabel = if (open) "Hide $what" else "Show $what", role = Role.Button, onClick = onToggle)
+            .padding(top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(text, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-        Icon(if (open) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = if (open) "Hide $what" else "Show $what")
+        FoldChevron(open)
     }
     HorizontalDivider()
 }
@@ -265,6 +269,7 @@ fun SessionChatScreen(nav: Nav, id: String, title: String) {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(bottom = 4.dp))
                 }
+                s.prOutcome?.takeIf { s.space == "build" }?.let { PROutcomeCard(s.id, it, Modifier.padding(bottom = 4.dp)) }
             }
         }
     }

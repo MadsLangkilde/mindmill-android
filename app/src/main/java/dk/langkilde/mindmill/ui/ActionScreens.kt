@@ -1,5 +1,7 @@
 package dk.langkilde.mindmill.ui
 
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -252,13 +254,17 @@ fun DataRowView(r: DataRow, nav: Nav?) {
         is DataRow.Link.WorkItem -> Screen.WorkItemDetail(r.raw)
         null -> null
     }
+    val folds = r.details.isNotEmpty() && (target == null || nav == null)
     Column(Modifier.fillMaxWidth()) {
         ListRow(
             r.title, subtitle = r.subtitle.ifBlank { null },
+            modifier = if (folds) Modifier.semantics { stateDescription = if (open) "Expanded" else "Collapsed" } else Modifier,
             onClick = { if (target != null && nav != null) nav.go(target) else open = !open },
-            trailing = if (r.details.isNotEmpty() && target != null) {
-                { TextButton(onClick = { open = !open }) { Text(if (open) "Less" else "More") } }
-            } else null,
+            trailing = when {
+                folds -> ({ FoldChevron(open) })
+                r.details.isNotEmpty() -> ({ TextButton(onClick = { open = !open }) { Text(if (open) "Less" else "More") } })
+                else -> null
+            },
         )
         if (open) {
             Column(Modifier.padding(start = 8.dp, bottom = 8.dp)) {

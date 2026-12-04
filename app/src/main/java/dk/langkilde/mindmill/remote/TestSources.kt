@@ -40,7 +40,7 @@ data class TestSources(val localBranch: String?, val sessions: List<BuildSource>
     fun find(id: String?): BuildSource? = sessions.firstOrNull { it.id == id }
 
     companion object {
-        const val LOCAL = "This Mac's version"
+        const val LOCAL = "The project's own copy"
         val MISSING = TestSources(null, emptyList(), supported = false)
 
         fun parse(o: JsonObject): TestSources =
@@ -91,6 +91,25 @@ data class BuildLog(val log: String, val firstError: String?) {
         fun parse(o: JsonObject) = BuildLog(o.string("log").orEmpty(), o.string("firstError")?.trim()?.takeIf { it.isNotEmpty() })
     }
 }
+
+/** `test.fix`'s answer: the session asked to fix a build ([continued]: the build's own session goes on), and what to say. */
+data class FixAsked(val session: String, val title: String, val continued: Boolean, val speech: String) {
+    companion object {
+        fun parse(o: JsonObject): FixAsked? {
+            val session = o.text("session")?.takeIf { it.isNotBlank() } ?: return null
+            val title = o.string("title")?.takeIf { it.isNotBlank() } ?: "the session"
+            return FixAsked(session, title, o.bool("continued") == true,
+                o.string("speech")?.takeIf { it.isNotBlank() } ?: "Asked “$title” to fix it. When it's done, the new version comes here.")
+        }
+
+        /** What the phone says when the Mac is too old for `test.fix`. */
+        const val UPDATE_MAC = "Mindmill on the Mac can't fix builds yet. Update it there."
+    }
+}
+
+/** `test.fix` for [delivery]: [note] is what the user adds; [newSession] starts a new session even when the build's own could go on. */
+suspend fun fixBuild(delivery: String, note: String?, newSession: Boolean, call: suspend (method: String, params: JsonObject) -> JsonObject): FixAsked? =
+    FixAsked.parse(call("test.fix", jsonOf("delivery" to delivery, "text" to note?.trim()?.takeIf { it.isNotEmpty() }, "new" to newSession.takeIf { it })))
 
 /** `test.deliver` for [target] in [scope]: with [session], the version that Build session works on; without, the Mac's own copy. */
 suspend fun ActionRunner.deliverTest(target: String, scope: String?, session: String?): ActionOutcome =
