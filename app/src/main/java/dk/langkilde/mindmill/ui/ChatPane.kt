@@ -27,14 +27,24 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.HourglassTop
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.PrecisionManufacturing
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
@@ -61,7 +71,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -73,7 +88,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import dk.langkilde.mindmill.remote.ChatItem
-import dk.langkilde.mindmill.remote.ChatLog
 import dk.langkilde.mindmill.remote.ChatRow
 import dk.langkilde.mindmill.remote.ChatRows
 import dk.langkilde.mindmill.remote.ChoiceOption
@@ -93,9 +107,8 @@ import dk.langkilde.mindmill.voice.VoiceUi
 import dk.langkilde.mindmill.voice.VoiceConversation
 import dk.langkilde.mindmill.voice.LivePhase
 import dk.langkilde.mindmill.voice.LiveUi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import java.util.Locale
 
 /** Speech to text for a text field: one utterance at a time, on the phone. */
@@ -298,9 +311,9 @@ private fun SlashList(skills: List<SkillInfo>, onPick: (SkillInfo) -> Unit) {
 }
 
 /**
- * Live chat inside the conversation: what is heard so far shows as the next message of yours, with "Listening…",
- * and goes once it is sent; while Claude works or a reply is read out, a quiet line says how to stop it. A problem
- * shows as a notice. Ending live chat is the message box's stop button.
+ * Live chat inside the conversation: what is heard so far shows as the next message of yours, with "Listening…";
+ * once sent it is in the chat like a typed message. While the session works or a reply is read out, a quiet line
+ * says how to stop it. A problem shows as a notice. Ending live chat is the message box's stop button.
  */
 @Composable
 fun LiveTurn(live: LiveChat, ui: LiveUi) {
@@ -322,29 +335,41 @@ fun LiveTurn(live: LiveChat, ui: LiveUi) {
                 }
             }
             ui.phase == LivePhase.SPEAKING -> LiveLine("Reading the reply. Talk to interrupt.", "Stop reading") { live.stopSpeaking() }
-            ui.working -> LiveLine("Say “stop” to stop it, or keep talking to add more.", "Stop") { live.stopWork() }
+            ui.phase == LivePhase.PAUSED -> LiveLine("Paused while another app has the audio.", "Resume") { live.resume() }
+            ui.working -> LiveLine("It's working. Say “stop” to stop it; what else you say waits until it's done.", "Stop") { live.stopWork() }
             ui.phase == LivePhase.LISTENING -> Box(Modifier.fillMaxWidth(), contentAlignment = BiasAlignment(1f, 0f)) {
                 LiveLabel("Listening… · ${VoiceConfig.ON_PHONE}", cs.primary)
             }
-            ui.phase == LivePhase.PAUSED -> LiveLine("Paused while another app has the audio.")
             else -> LiveLine("Starting…")
         }
     }
 }
 
 /**
- * Live voice in the session through the Mac's voice API: what the voice model hears shows as your next message with
- * "Listening…"; while it speaks, a line to stop it. Which voice it is shows while it listens.
+ * Live voice in the session through the Mac's voice API: only what is being said right now, since the Mac writes
+ * what was said into the session's transcript. What the voice model hears shows as your next message with
+ * "Listening…", what it says as its reply so far, then a line for the state. With [showSaid] (no session yet, or a
+ * Mac that doesn't write live voice into the transcript) what was said shows here too.
  */
 @Composable
-fun ApiLiveTurn(voice: VoiceConversation, ui: VoiceUi) {
+fun ApiLiveTurn(voice: VoiceConversation, ui: VoiceUi, showSaid: Boolean = true) {
     val cs = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth()) {
-        ui.notice?.let { NoticeBar(it, Modifier.padding(bottom = 4.dp), error = true, onDismiss = { voice.dismissNotice() }) }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        ui.notice?.let { NoticeBar(it, error = true, onDismiss = { voice.dismissNotice() }) }
+        if (showSaid) {
+            ui.bubbles.filter { it.final && (it.role == "user" || it.role.startsWith("assistant")) }.forEach { b ->
+                ChatBubble(if (b.role == "user") "user" else "assistant", b.text)
+            }
+        }
+        if (ui.starting) {
+            LiveLine("Starting ${ui.engineLabel.takeIf { it.isNotBlank() } ?: "the voice"}…")
+            return@Column
+        }
         val phase = ui.phase.lowercase()
-        when {
-            ui.starting -> LiveLine("Starting ${ui.engineLabel.takeIf { it.isNotBlank() } ?: "the voice"}…")
-            ui.partial.isNotBlank() -> Box(Modifier.fillMaxWidth(), contentAlignment = BiasAlignment(1f, 0f)) {
+        val speaking = ui.speaking
+        speaking?.let { ChatBubble("assistant", it, label = "Speaking…") }
+        if (ui.partial.isNotBlank()) {
+            Box(Modifier.fillMaxWidth(), contentAlignment = BiasAlignment(1f, 0f)) {
                 Surface(color = cs.primaryContainer, shape = RoundedCornerShape(14.dp), modifier = Modifier.padding(start = 40.dp)) {
                     Column(Modifier.padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 2.dp)) {
                         Text(ui.partial, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(end = 8.dp))
@@ -352,10 +377,12 @@ fun ApiLiveTurn(voice: VoiceConversation, ui: VoiceUi) {
                     }
                 }
             }
-            phase.startsWith("speaking") -> LiveLine("Speaking. Talk to interrupt.", "Stop") { voice.stopSpeaking() }
-            phase.startsWith("thinking") -> Unit
+        }
+        when {
             ui.paused -> LiveLine("Paused while another app has the audio.")
-            else -> Box(Modifier.fillMaxWidth(), contentAlignment = BiasAlignment(1f, 0f)) {
+            phase.startsWith("speaking") || speaking != null -> LiveLine("Speaking. Talk to interrupt.", "Stop") { voice.stopSpeaking() }
+            phase.startsWith("thinking") -> LiveLine("Thinking…")
+            ui.partial.isBlank() -> Box(Modifier.fillMaxWidth(), contentAlignment = BiasAlignment(1f, 0f)) {
                 LiveLabel("Listening… · ${ui.engineLabel}", cs.primary)
             }
         }
@@ -380,10 +407,12 @@ private fun LiveLine(text: String, action: String? = null, onAction: () -> Unit 
 }
 
 /**
- * One session's chat: loads with `session.get`, follows `session.changed`, and sends with `session.send`. The steps
- * Claude takes fold into one row between messages; the last reply's options are buttons while the session waits;
- * a refused tool can be allowed here. [header] goes above the messages (inside the list, so it scrolls away), with
- * the session as the Mac last described it.
+ * One session's chat: loads with `session.get`, follows `session.changed`, and sends with `session.send`, on the
+ * transcript it shares with live chat ([dk.langkilde.mindmill.voice.LiveChat.chats]). The steps Claude takes fold into
+ * one row between messages; messages from others than the user (another session, Mindmill, a factory, live voice)
+ * show on the left with who sent them; the last reply's options are buttons while the session waits; a refused tool
+ * can be allowed here; messages that wait for the turn under way are counted above the message box. [header] goes
+ * above the messages (inside the list, so it scrolls away), with the session as the Mac last described it.
  */
 @Composable
 fun ChatPane(
@@ -399,60 +428,62 @@ fun ChatPane(
     val conn by app.connection.state.collectAsState()
     val live by app.liveChat.ui.collectAsState()
     val startLive = rememberLiveStarter()
-    val log = remember(id) { ChatLog() }
-    var version by remember(id) { mutableIntStateOf(0) }
-    var loaded by remember(id) { mutableStateOf(false) }
-    var problem by remember(id) { mutableStateOf<String?>(null) }
+    val chats = app.liveChat.chats
+    val chat = remember(id) { chats.acquire(id) }
+    DisposableEffect(chat) { onDispose { chats.release(chat.id) } }
+    val version by chat.version.collectAsState()
+    val log = chat.log
     var giveBack by remember(id) { mutableStateOf<String?>(null) }
-    val lock = remember(id) { Mutex() }
     val listState = rememberLazyListState()
 
-    suspend fun fetch() = lock.withLock {
-        try {
-            val since = log.since
-            val r = app.call("session.get", jsonOf("id" to id, "since" to since))
-            if (log.apply(r, since)) log.apply(app.call("session.get", jsonOf("id" to id, "since" to 0)), 0)
-            log.title?.let(onTitle)
-            problem = null
-        } catch (e: Exception) {
-            problem = e.userMessage()
-        }
-        loaded = true
-        version++
-    }
-
     fun send(text: String) {
-        log.addPending(text)
-        version++
         scope.launch {
             try {
-                app.call("session.send", jsonOf("id" to id, "text" to text))
-                fetch()
+                chat.send(text)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                log.dropPending(text)
-                version++
                 giveBack = text
                 app.notSent(e)
             }
         }
     }
 
-    LaunchedEffect(id, conn is ConnectionState.Connected) { if (conn is ConnectionState.Connected) fetch() }
-    LaunchedEffect(id) {
-        app.events.collect { e ->
-            if (e.name == "session.changed" && e.data.text("id") == id) fetch()
+    fun resend(key: Long) {
+        scope.launch {
+            try {
+                chat.resend(key)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                app.notSent(e)
+            }
         }
     }
-    val items = remember(version) { log.items }
-    val session = remember(version) { log.session?.let(SessionInfo::parse) }
+
+    LaunchedEffect(id, conn is ConnectionState.Connected) { if (conn is ConnectionState.Connected) chat.fetch() }
+    LaunchedEffect(id) {
+        app.events.collect { e ->
+            if (e.name == "session.changed" && e.data.text("id") == id) chat.fetch()
+        }
+    }
+    LaunchedEffect(chat, version) { log.title?.let(onTitle) }
+    val items = remember(chat, version) { log.items }
+    val session = remember(chat, version) { log.session?.let(SessionInfo::parse) }
     val locked = sendLock() != null
-    val rows = remember(version) { ChatRows.group(items) }
-    val suggestions = remember(version) { log.suggestions }
-    val active = remember(version) { ReplyParts.activeIndex(items, log.busy) }
+    val rows = remember(chat, version) { ChatRows.group(items) }
+    val suggestions = remember(chat, version) { log.suggestions }
+    val active = remember(chat, version) { ReplyParts.activeIndex(items, log.busy) }
+    val busy = remember(chat, version) { log.busy }
+    val queued = remember(chat, version) { log.queued }
+    val voiceWritten = app.connection.hello?.writesLiveVoice == true ||
+        remember(chat, version) { items.any { it.spoken || it.from?.kind == "voice" } }
+    val loaded = chat.loaded
+    val problem = chat.problem
     val lastIsSteps = rows.lastOrNull() is ChatRow.Steps
     // Opening a session lands at the end at once; only what arrives afterwards glides into view.
     var shownCount by remember(id) { mutableIntStateOf(0) }
-    LaunchedEffect(items.size, log.busy) {
+    LaunchedEffect(items.size, busy) {
         if (items.isEmpty()) return@LaunchedEffect
         // The list may not have laid the new rows out yet; past the end lands on the last one.
         val last = maxOf(listState.layoutInfo.totalItemsCount - 1, rows.size + 8)
@@ -475,7 +506,9 @@ fun ChatPane(
             scope.launch {
                 try {
                     app.call("session.keeping", jsonOf("id" to id, "keeping" to k))
-                    fetch()
+                    chat.fetch()
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     app.done(e.userMessage(), error = true)
                 }
@@ -487,21 +520,27 @@ fun ChatPane(
             else if (items.isEmpty()) item(key = "empty") { ListEmptyState(emptyText) }
             items(rows, key = { it.key }) { row ->
                 when (row) {
-                    is ChatRow.Steps -> StepsRow(row, running = log.busy && row == rows.last())
-                    is ChatRow.Message -> when (row.item.role) {
-                        "assistant" -> AssistantMessage(row.item.text, if (row.index == active && !locked) ::send else null)
-                        "status" -> QuietLine(row.item.text)
-                        "limit" -> LimitLine(row.item.text)
-                        else -> ChatBubble(row.item)
+                    is ChatRow.Steps -> StepsRow(row, running = busy && row == rows.last())
+                    is ChatRow.Message -> {
+                        val item = row.item
+                        when {
+                            item.local -> PhoneNote(item.text)
+                            item.from != null -> SenderMessage(item)
+                            item.role == "assistant" -> AssistantMessage(item.text, if (row.index == active && !locked) ::send else null)
+                            item.role == "status" -> QuietLine(item.text)
+                            item.role == "limit" -> LimitLine(item.text)
+                            item.role == "user" -> UserMessage(item, onResend = ::resend, onDiscard = chat::discard)
+                            else -> ChatBubble(item)
+                        }
                     }
                 }
             }
             if (suggestions.isNotEmpty()) {
-                item(key = "suggestions") { SuggestionCards(suggestions, onChanged = { scope.launch { fetch() } }) }
+                item(key = "suggestions") { SuggestionCards(suggestions, onChanged = { scope.launch { chat.fetch() } }) }
             }
-            if (apiHere) item(key = "live") { ApiLiveTurn(app.voice, voiceUi) }
+            if (apiHere) item(key = "live") { ApiLiveTurn(app.voice, voiceUi, showSaid = !voiceWritten) }
             else if (liveHere) item(key = "live") { LiveTurn(app.liveChat, live) }
-            if (log.busy && !lastIsSteps) {
+            if (busy && !lastIsSteps) {
                 item(key = "working") {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {
                         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -510,8 +549,9 @@ fun ChatPane(
                 }
             }
         }
-        problem?.let { ErrorState(it, onRetry = { scope.launch { fetch() } }, compact = true) }
-        if (log.state == "blocked" && !log.busy) PermissionCard(id, log.denials)
+        problem?.let { ErrorState(it, onRetry = { scope.launch { chat.fetch() } }, compact = true) }
+        if (log.state == "blocked" && !busy) PermissionCard(id, log.denials)
+        if (queued > 0) QueuedLine(queued)
         Composer(
             placeholder = placeholder, draftKey = id, slash = SlashSource(id, null),
             onSend = ::send,
@@ -611,6 +651,131 @@ private fun QuietLine(text: String) {
         modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp))
 }
 
+/** What live chat said on the phone besides the replies ("Got it…", "Stopped."), quietly; the Mac doesn't have it. */
+@Composable
+private fun PhoneNote(text: String) {
+    val cs = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Default.PhoneAndroid, contentDescription = "Said by the phone", tint = cs.onSurfaceVariant, modifier = Modifier.size(14.dp))
+        Text(text, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, modifier = Modifier.weight(1f).padding(start = 6.dp))
+    }
+}
+
+/** How many messages wait for the turn under way, above the message box. */
+@Composable
+private fun QueuedLine(count: Int) {
+    val cs = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().padding(top = 4.dp, start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Default.HourglassTop, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(16.dp))
+        Text(
+            if (count == 1) "1 waiting: it gets to it when it's done" else "$count waiting: it gets to them when it's done",
+            style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, modifier = Modifier.weight(1f).padding(start = 6.dp),
+        )
+    }
+}
+
+/** A message of the user's, on the right: said out loud (a microphone), on its way, or not sent, to send again. */
+@Composable
+private fun UserMessage(item: ChatItem, onResend: (Long) -> Unit, onDiscard: (Long) -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val waiting = item.pending && !item.failed
+    Box(Modifier.fillMaxWidth(), contentAlignment = BiasAlignment(1f, 0f)) {
+        Surface(
+            color = if (item.failed) cs.errorContainer else cs.primaryContainer, shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.padding(start = 40.dp),
+        ) {
+            Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = if (item.failed) 2.dp else 8.dp)) {
+                SelectionContainer {
+                    Text(markdownish(item.body), style = MaterialTheme.typography.bodyMedium, color = if (waiting) cs.onSurfaceVariant else Color.Unspecified)
+                }
+                val status = when {
+                    item.failed -> "Not sent"
+                    item.pending -> "Sending…"
+                    else -> null
+                }
+                if (item.spoken || status != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
+                        if (item.spoken) Icon(Icons.Default.Mic, contentDescription = "Said out loud", modifier = Modifier.size(14.dp))
+                        status?.let {
+                            Text(it, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = if (item.spoken) 4.dp else 0.dp))
+                        }
+                    }
+                }
+                val key = item.key
+                if (item.failed && key != null) {
+                    val colors = ButtonDefaults.textButtonColors(contentColor = cs.onErrorContainer)
+                    ChipFlow {
+                        TextButton(onClick = { onResend(key) }, colors = colors) { Text("Send again") }
+                        TextButton(onClick = { onDiscard(key) }, colors = colors) { Text("Remove") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun senderIcon(kind: String): ImageVector = when (kind) {
+    "overview" -> Icons.Default.Dashboard
+    "app" -> Icons.Default.Notifications
+    "factory" -> Icons.Default.PrecisionManufacturing
+    "voice" -> Icons.Default.RecordVoiceOver
+    "cli" -> Icons.Default.Terminal
+    "person" -> Icons.Default.Person
+    else -> Icons.Default.Forum
+}
+
+/**
+ * A message the session got from someone other than the user (another session, the overview, Mindmill, a factory,
+ * live voice, the command line, a person): on the left like a reply, in a colour of its own, with an icon for the
+ * kind and who sent it above it. A long one starts folded.
+ */
+@Composable
+private fun SenderMessage(item: ChatItem) {
+    val from = item.from ?: return
+    val cs = MaterialTheme.colorScheme
+    val (bg, fg) = Contrast.pick(
+        listOf(
+            cs.tertiaryContainer to cs.onTertiaryContainer,
+            cs.secondaryContainer to cs.onSecondaryContainer,
+            cs.surfaceContainerHighest to cs.onSurface,
+        ),
+        argb = { it.toArgb() },
+    )
+    val body = item.body.trim()
+    val long = body.length > FOLD_CHARS || body.lines().size > FOLD_LINES
+    var open by rememberSaveable(body) { mutableStateOf(!long) }
+    val shown = if (open) body else body.lines().take(FOLD_LINES / 2).joinToString("\n").take(FOLD_CHARS / 2).trimEnd() + "…"
+    Box(Modifier.fillMaxWidth(), contentAlignment = BiasAlignment(-1f, 0f)) {
+        Surface(color = bg, contentColor = fg, shape = RoundedCornerShape(14.dp), modifier = Modifier.padding(end = 24.dp).animateContentSize()) {
+            Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = if (long) 2.dp else 8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(senderIcon(from.kind), contentDescription = null, modifier = Modifier.size(16.dp))
+                    Text(
+                        from.name, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f, fill = false).padding(start = 6.dp),
+                    )
+                    if (item.spoken) {
+                        Icon(Icons.Default.Mic, contentDescription = "Said out loud", modifier = Modifier.padding(start = 6.dp).size(14.dp))
+                    }
+                }
+                if (body.isNotEmpty()) {
+                    SelectionContainer {
+                        Text(markdownish(shown), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 4.dp))
+                    }
+                }
+                if (long) {
+                    TextButton(onClick = { open = !open }, colors = ButtonDefaults.textButtonColors(contentColor = fg)) {
+                        Text(if (open) "Show less" else "Show all")
+                    }
+                }
+            }
+        }
+    }
+}
+
+private const val FOLD_CHARS = 700
+private const val FOLD_LINES = 14
+
 /**
  * A reply: Markdown, with its ```choices blocks as buttons when [onChoose] is given (the latest reply, while the
  * session waits for the user); otherwise the options are listed as plain text.
@@ -688,10 +853,11 @@ private fun ChoiceList(choices: ReplyPart.Choices) {
 }
 
 @Composable
-fun ChatBubble(m: ChatItem) = ChatBubble(m.role, m.text, m.pending)
+fun ChatBubble(m: ChatItem) = ChatBubble(m.role, m.body, m.pending)
 
+/** A plain message bubble: the user's on the right, anything else on the left; [label] under it (else "Sending…" while [pending]). */
 @Composable
-fun ChatBubble(role: String, text: String, pending: Boolean = false) {
+fun ChatBubble(role: String, text: String, pending: Boolean = false, label: String? = null) {
     val mine = role == "user"
     val quiet = role == "status" || role == "tool"
     val color = when {
@@ -713,7 +879,9 @@ fun ChatBubble(role: String, text: String, pending: Boolean = false) {
                         color = if (pending) MaterialTheme.colorScheme.onSurfaceVariant else Color.Unspecified,
                     )
                 }
-                if (pending) Text("Sending…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                (label ?: "Sending…".takeIf { pending })?.let {
+                    Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
     }

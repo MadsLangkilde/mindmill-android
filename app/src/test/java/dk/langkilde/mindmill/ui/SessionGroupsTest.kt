@@ -173,4 +173,42 @@ class SessionGroupsTest {
         assertEquals("Needs permission", SessionGroups.stateTitle("blocked"))
         assertEquals("Not running", SessionGroups.stateTitle("stopped"))
     }
+
+    @Test fun askedAndIncognitoSessionsSaySo() {
+        val p = SessionInfo.parse(parseJsonObject(
+            """{"id":"q","title":"How does login work?","space":"build","ask":true,"keeping":"incognito","kind":"questions","kindTitle":"Questions","queued":2}""",
+        )!!)
+        assertTrue(p.ask)
+        assertTrue(p.incognito)
+        assertEquals(2, p.queued)
+        val old = SessionInfo.parse(parseJsonObject("""{"id":"o","space":"build"}""")!!)
+        assertFalse(old.ask)
+        assertFalse(old.incognito)
+        assertEquals(0, old.queued)
+    }
+
+    @Test fun buildPutsQuestionsAfterTheScopesNeverAmongThem() {
+        val list = listOf(
+            s("w1", space = "build", scope = "web", updated = 3.0),
+            s("q1", space = "build", scope = "web", updated = 9.0, kind = "questions", kindTitle = "Questions").copy(ask = true),
+            s("b1", space = "build", scope = "billing", role = "lead", updated = 2.0),
+            s("h1", space = "build", scope = "billing", role = "member", lead = "b1", updated = 8.0),
+            s("q2", space = "build", updated = 1.0, state = "waiting").copy(ask = true, keeping = "incognito"),
+            s("qa", space = "build", scope = "web", archived = true).copy(ask = true),
+            s("pq", space = "plan", kind = "questions").copy(ask = true),
+        )
+        val g = SessionGroups.build(list, listOf("billing" to "Billing", "web" to "Web shop"))
+        assertEquals(listOf("Billing", "Web shop", "Questions"), g.groups.map { it.title })
+        assertEquals(listOf("b1", "h1"), g.groups[0].rows.map { it.session.id })
+        assertEquals(listOf("w1"), g.groups[1].rows.map { it.session.id })
+        assertEquals(listOf("q1", "q2"), g.groups.last().rows.map { it.session.id })
+        assertEquals(SessionGroups.QUESTIONS, g.groups.last().id)
+        assertEquals(1, g.groups.last().needsYou)
+        assertEquals(listOf("qa"), g.archived.map { it.id })
+
+        val onlyQuestions = SessionGroups.build(listOf(s("q", space = "build").copy(ask = true)), emptyList())
+        assertEquals(listOf("Questions"), onlyQuestions.groups.map { it.title })
+        val plan = SessionGroups.plan(listOf(s("pq", kind = "questions").copy(ask = true), s("pa", role = "assistant", kind = "assistant").copy(ask = true)))
+        assertEquals("Plan keeps grouping by kind", listOf("assistant", "questions"), plan.groups.map { it.id })
+    }
 }

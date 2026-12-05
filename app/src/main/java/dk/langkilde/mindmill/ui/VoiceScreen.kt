@@ -65,8 +65,10 @@ import dk.langkilde.mindmill.remote.bool
 import dk.langkilde.mindmill.remote.jsonOf
 import dk.langkilde.mindmill.remote.string
 import dk.langkilde.mindmill.remote.userMessage
+import dk.langkilde.mindmill.voice.Bubble
 import dk.langkilde.mindmill.voice.KeyCheck
 import dk.langkilde.mindmill.voice.VoiceActionCard
+import dk.langkilde.mindmill.voice.VoiceEntry
 import dk.langkilde.mindmill.voice.VoiceProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -106,8 +108,10 @@ fun VoiceScreen(nav: Nav) {
     }
 
     val listState = rememberLazyListState()
-    val rows = ui.bubbles.size + ui.cards.size
-    LaunchedEffect(rows, ui.partial) { if (rows > 0) listState.animateScrollToItem(listState.layoutInfo.totalItemsCount.coerceAtLeast(1) - 1) }
+    val timeline = ui.timeline
+    LaunchedEffect(timeline.size, ui.partial) {
+        if (timeline.isNotEmpty() || ui.partial.isNotBlank()) listState.animateScrollToItem(listState.layoutInfo.totalItemsCount.coerceAtLeast(1) - 1)
+    }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val optionsMax = maxHeight * 0.6f
@@ -144,12 +148,16 @@ fun VoiceScreen(nav: Nav) {
                         }
                     }
                 }
-                if (ui.bubbles.isEmpty() && ui.partial.isBlank()) {
+                if (timeline.isEmpty() && ui.partial.isBlank()) {
                     item { ListEmptyState(if (ui.active) "Listening. Say something." else "No conversation yet.") }
                 }
-                items(ui.bubbles) { b -> ChatBubble(if (b.role == "user") "user" else "assistant", b.text) }
-                if (ui.partial.isNotBlank()) item { ChatBubble("status", ui.partial) }
-                items(ui.cards) { card -> VoiceCard(card, nav) }
+                items(timeline) { entry ->
+                    when (entry) {
+                        is VoiceEntry.Said -> Said(entry.bubble)
+                        is VoiceEntry.Done -> VoiceCard(entry.card, nav)
+                    }
+                }
+                if (ui.partial.isNotBlank()) item { ChatBubble("user", ui.partial, label = "Listening…") }
             }
             if (!ui.active) {
                 Column(Modifier.fillMaxWidth().heightIn(max = optionsMax).verticalScroll(rememberScrollState())) {
@@ -167,6 +175,18 @@ fun VoiceScreen(nav: Nav) {
                 }
             }
         }
+    }
+}
+
+/** One thing said: the user's on the right, the reply on the left, the phone's own notes quietly. */
+@Composable
+private fun Said(b: Bubble) {
+    when {
+        b.role == "user" -> ChatBubble("user", b.text)
+        b.role.startsWith("assistant") -> ChatBubble("assistant", b.text, label = "Speaking…".takeIf { b.role == "assistant" && !b.final })
+        b.role == "error" -> ChatBubble("error", b.text)
+        else -> Text(b.text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp))
     }
 }
 

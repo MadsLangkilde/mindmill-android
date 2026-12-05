@@ -36,7 +36,12 @@ data class HelloInfo(
     val instance: InstanceRef? = null,
     /** The launcher's port when it may start Mindmill on the Mac; null when it is off or the Mac is older. */
     val launcherPort: Int? = null,
+    /** What the Mac can do that older ones couldn't (`liveVoiceTranscript`, `queue`, …); empty from older Macs. */
+    val features: Set<String> = emptySet(),
 ) {
+    /** Live voice writes what is said into the session, so the chat shows it from there. */
+    val writesLiveVoice: Boolean get() = "liveVoiceTranscript" in features
+
     companion object {
         fun parse(o: JsonObject) = HelloInfo(
             name = o.string("name") ?: "Mac",
@@ -47,6 +52,7 @@ data class HelloInfo(
             sections = o.strings("sections"),
             instance = InstanceRef.parse(o.obj("instance")),
             launcherPort = o.obj("launcher").int("port")?.takeIf { it in 1..65535 },
+            features = o.strings("features").toSet(),
         )
     }
 }
@@ -92,6 +98,16 @@ class RemoteConnection(
     private val _launch = MutableStateFlow<LaunchState>(LaunchState.Idle)
     /** Asking the active Mac's launcher to start Mindmill, and what it said. */
     val launch: StateFlow<LaunchState> = _launch
+
+    private val _restart = MutableStateFlow<RestartState>(RestartState.Idle)
+    /** Restarting Mindmill on the active Mac from the phone, and how it went; see [restartMac]. */
+    val restart: StateFlow<RestartState> = _restart
+
+    /** The launcher said Mindmill runs, yet it doesn't take the connection: it may be stuck. Until it connects. */
+    @Volatile private var startSaidRunning = false
+    /** Counts the `hello`s that got through, so a restart can tell a new connection from the one it began on. */
+    @Volatile private var hellos = 0
+    @Volatile private var checkingAlive = false
 
     /** The user said not now to starting Mindmill on the Mac; until it connects again. */
     @Volatile private var declined = false
@@ -157,6 +173,7 @@ class RemoteConnection(
             }
             val result = launcher.start(pairing.orderedHosts, port, pairing.token)
             if (active?.isMac(pairing.fingerprint) != true) return@launch
+            if (result == LaunchResult.RUNNING) startSaidRunning = true
             if (result.ok) {
                 val starting = LaunchState.Starting(pairing.macName, result == LaunchResult.RUNNING, System.currentTimeMillis())
                 _launch.value = starting
@@ -185,6 +202,81 @@ class RemoteConnection(
 
     fun dismissLaunch() {
         if (_launch.value is LaunchState.Failed) _launch.value = LaunchState.Idle
+    }
+
+    /**
+     * Restarts Mindmill on the active Mac: `app.restart` while it answers ([force] even with changes not saved there),
+     * else the Mac's launcher (`RESTART`), else it says to restart it on the Mac. While it restarts the phone says so,
+     * reconnects by itself, and gives up after a minute.
+     */
+    fun restartMac(force: Boolean = false) {
+        val pairing = active ?: return
+        val now = _restart.value
+        if (now is RestartState.Asking || now is RestartState.Restarting) return
+        _restart.value = RestartState.Asking(pairing.macName)
+        scope.launch {
+            val answer = askAppToRestart(force)
+            if (active?.isMac(pairing.fingerprint) != true) return@launch
+            val begun = hellos
+            val port = pairing.launcherPort
+            var step = RestartFlow.afterApp(answer, port != null, pairing.macName)
+            if (step == RestartStep.UseLauncher && port != null) {
+                val result = launcher.restart(pairing.orderedHosts, port, pairing.token)
+                if (active?.isMac(pairing.fingerprint) != true) return@launch
+                step = RestartFlow.afterLauncher(result, pairing.macName)
+                if (result.ok && hellos == begun && state.value is ConnectionState.Connected) closeLink()
+            }
+            when (val s = step) {
+                RestartStep.Reconnect -> awaitRestart(pairing.macName, begun)
+                is RestartStep.AskForce -> _restart.value = RestartState.Unsaved(pairing.macName, s.reason)
+                is RestartStep.Explain -> _restart.value = RestartState.Failed(pairing.macName, s.message)
+                RestartStep.UseLauncher -> _restart.value = RestartState.Idle
+            }
+        }
+    }
+
+    private suspend fun askAppToRestart(force: Boolean): AppRestartAnswer {
+        if (state.value !is ConnectionState.Connected || !rpc.isOpen) return AppRestartAnswer.NoAnswer
+        return try {
+            AppRestartAnswer.parse(rpc.call("app.restart", jsonOf("force" to force.takeIf { it }), APP_RESTART_TIMEOUT_MS))
+        } catch (e: RemoteException) {
+            AppRestartAnswer.from(e, wasOpen = true)
+        }
+    }
+
+    /** [begun]: [hellos] when the restart began; a later one means Mindmill is back. */
+    private fun awaitRestart(mac: String, begun: Int) {
+        fun back() = hellos != begun && state.value is ConnectionState.Connected
+        if (back()) return restarted(mac)
+        val r = RestartState.Restarting(mac, System.currentTimeMillis())
+        _restart.value = r
+        machine?.reset()
+        declined = false
+        loud = true
+        retryNow()
+        scope.launch {
+            delay(SWITCH_PATIENCE_MS)
+            if (_restart.value !== r) return@launch
+            if (back()) restarted(mac)
+            else _restart.value = RestartState.Failed(mac, RestartFlow.gaveUp(mac, neverLeft = hellos == begun && state.value is ConnectionState.Connected))
+        }
+    }
+
+    /** Clears what restarting said (a reason to confirm, a failure, that it is back). */
+    fun dismissRestart() {
+        when (_restart.value) {
+            is RestartState.Unsaved, is RestartState.Failed, is RestartState.Done -> _restart.value = RestartState.Idle
+            else -> Unit
+        }
+    }
+
+    /** A request got no answer in time: ask whether Mindmill still answers, and reconnect when it doesn't. */
+    fun checkResponsive() {
+        if (state.value !is ConnectionState.Connected || checkingAlive) return
+        checkingAlive = true
+        scope.launch {
+            try { checkAlive() } finally { checkingAlive = false }
+        }
     }
 
     /** Try again now instead of waiting out the backoff. Does nothing while connected. */
@@ -256,6 +348,8 @@ class RemoteConnection(
         _lastHello.value = null
         _switching.value = null
         _launch.value = LaunchState.Idle
+        _restart.value = RestartState.Idle
+        startSaidRunning = false
         declined = false
         val next = active
         _state.value = next?.let { ConnectionState.Connecting(it.macName, null, 0, false) } ?: ConnectionState.NotPaired
@@ -329,6 +423,9 @@ class RemoteConnection(
                         _launch.value = LaunchState.Idle
                         _lastHello.value = info
                         declined = false
+                        startSaidRunning = false
+                        hellos++
+                        if (_restart.value is RestartState.Restarting) restarted(pairing.macName)
                         _state.value = m.connected(host, info)
                         l.closed.await()
                         problems += ConnectionProblem(ConnectionProblem.Kind.DROPPED)
@@ -340,7 +437,8 @@ class RemoteConnection(
                             )
                             return
                         }
-                        problems += ConnectionProblem(ConnectionProblem.Kind.OTHER, e.userMessage())
+                        problems += if (e.code == ErrorCodes.TIMEOUT) ConnectionProblem(ConnectionProblem.Kind.NOT_ANSWERING)
+                        else ConnectionProblem(ConnectionProblem.Kind.OTHER, e.userMessage())
                     }
                 }
                 problem = if (opened != null) problems.last() else ConnectionProblem.mostTelling(problems)
@@ -350,16 +448,27 @@ class RemoteConnection(
             val launcherPort = pairing.launcherPort
             val greets = problem.kind != ConnectionProblem.Kind.REFUSED && launcherPort != null && networkAvailable &&
                 !problem.needsUser && launcher.awake(pairing.orderedHosts, launcherPort)
+            val restarting = _restart.value is RestartState.Restarting
             if (networkAvailable && mindmillClosed(problem, greets)) {
                 m.reset()
-                _state.value = ConnectionState.MacClosed(pairing.macName, launcherPort != null, declined)
-                val starting = _launch.value is LaunchState.Starting
+                val notAnswering = (greets && problem.kind == ConnectionProblem.Kind.TIMEOUT) || startSaidRunning
+                _state.value = ConnectionState.MacClosed(pairing.macName, launcherPort != null, declined, notAnswering)
+                val starting = _launch.value is LaunchState.Starting || restarting
                 withTimeoutOrNull(if (starting) 2_000 else CLOSED_RECHECK_MS) { wake.receive() }
                 continue
             }
             val (st, delay) = m.failed(problem, System.currentTimeMillis())
             _state.value = st
-            withTimeoutOrNull(delay) { wake.receive() }
+            withTimeoutOrNull(if (restarting) minOf(delay, 2_000) else delay) { wake.receive() }
+        }
+    }
+
+    private fun restarted(mac: String) {
+        val done = RestartState.Done(mac)
+        _restart.value = done
+        scope.launch {
+            delay(RESTARTED_NOTICE_MS)
+            if (_restart.value === done) _restart.value = RestartState.Idle
         }
     }
 
@@ -477,6 +586,26 @@ const val CLOSED_RECHECK_MS = 10_000L
 
 /** How long the phone says Mindmill is starting after the launcher said OK. */
 const val START_PATIENCE_MS = 45_000L
+
+/** `app.restart` answers at once from a Mindmill that works; one that doesn't within this may hang. */
+const val APP_RESTART_TIMEOUT_MS = 8_000L
+
+/** How long "Mindmill restarted" stays once the phone is back. */
+const val RESTARTED_NOTICE_MS = 8_000L
+
+/** Restarting Mindmill on the active Mac from the phone. */
+sealed interface RestartState {
+    data object Idle : RestartState
+    /** Asking Mindmill (`app.restart`) or the Mac's launcher. */
+    data class Asking(val macName: String) : RestartState
+    /** It restarts; the phone reconnects. */
+    data class Restarting(val macName: String, val sinceMillis: Long) : RestartState
+    /** Mindmill has changes that aren't saved, so it didn't: show [reason] and offer "Restart anyway". */
+    data class Unsaved(val macName: String, val reason: String) : RestartState
+    data class Failed(val macName: String, val message: String) : RestartState
+    /** It restarted and the phone is connected again. */
+    data class Done(val macName: String) : RestartState
+}
 
 /** Asking a Mac's launcher to start Mindmill there. */
 sealed interface LaunchState {

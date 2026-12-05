@@ -134,15 +134,21 @@ class Speaker(context: Context, private val onDone: (String) -> Unit, private va
     }
 }
 
-/** Watches the microphone while the phone speaks, and calls [onSpeech] once the user starts talking over it. */
+/**
+ * Watches the microphone while the phone speaks, and calls [onSpeech] when something sounds like the user talking
+ * over it. The phone's own voice can come back through the microphone, so this only stops the speech to listen:
+ * the recogniser decides whether it was the user. [start] with `strict` after a false alarm.
+ */
 class BargeInMonitor(private val context: Context, private val onSpeech: () -> Unit) {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var running = false
+    @Volatile private var strict = false
     private var thread: Thread? = null
 
-    fun start() {
+    fun start(strict: Boolean = false) {
         if (running) return
         running = true
+        this.strict = strict
         thread = Thread({ watch() }, "barge-in").apply { start() }
     }
 
@@ -162,7 +168,7 @@ class BargeInMonitor(private val context: Context, private val onSpeech: () -> U
         }
         if (rec == null) { running = false; return }
         val effects = cleanupEffects(rec.audioSessionId)
-        val vad = EnergyVad(frameMs = 20)
+        val vad = EnergyVad.overSpeech(strict)
         val buf = ShortArray(frame)
         try {
             rec.startRecording()
@@ -314,7 +320,7 @@ class AndroidKeylessDevice(
     override fun stopListening() = recognizer.stop()
     override fun speak(text: String, utteranceId: String) = speaker.speak(text, utteranceId)
     override fun stopSpeaking() = speaker.stop()
-    override fun startBargeInWatch() = bargeIn.start()
+    override fun startBargeInWatch(strict: Boolean) = bargeIn.start(strict)
     override fun stopBargeInWatch() = bargeIn.stop()
 }
 

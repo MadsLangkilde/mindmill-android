@@ -1,9 +1,12 @@
 package dk.langkilde.mindmill.voice
 
-import dk.langkilde.mindmill.remote.ChatLog
+import dk.langkilde.mindmill.remote.Sender
+import dk.langkilde.mindmill.remote.SessionChat
+import dk.langkilde.mindmill.remote.SessionChats
 import dk.langkilde.mindmill.remote.jsonOf
 import dk.langkilde.mindmill.remote.text
 import dk.langkilde.mindmill.remote.userMessage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -26,16 +29,18 @@ data class LiveUi(
     val partial: String = "",
     /** Heard and not sent yet: sent after a pause, or with the send button. */
     val draft: String = "",
-    /** Claude works on something said in this live chat, so it can be stopped. */
+    /** The session works, so it can be stopped, and what is said now waits for it. */
     val working: Boolean = false,
     val notice: String? = null,
 )
 
 /**
  * Live chat in a session, on the phone: recognise speech until the user pauses, send it with `session.send` (or
- * `session.new` for a new session), say a short acknowledgement at once, keep listening while Claude works (more is
- * added, "stop" stops it), and speak Claude's reply as it arrives. The turn-taking is [LiveChatMachine]; this wires
- * it to the phone's speech and the Mac.
+ * `session.new` for a new session), say a short acknowledgement at once, keep listening while the session works
+ * (more is sent and waits there for the turn under way, "stop" stops it), and speak every reply that comes, in order.
+ * It works on the same transcript as the session's chat ([chats]), so what is said shows there at once, stays there
+ * to send again if it fails, and what the phone says besides the replies shows as notes. The turn-taking is
+ * [LiveChatMachine]; this wires it to the phone's speech and the Mac.
  */
 class LiveChat(
     private val call: suspend (String, JsonObject) -> JsonObject,
@@ -45,22 +50,33 @@ class LiveChat(
     private val _ui = MutableStateFlow(LiveUi())
     val ui: StateFlow<LiveUi> = _ui
 
-    private val log = ChatLog()
+    /** The session transcripts open on the phone, shared by the chat screens and live chat. */
+    val chats = SessionChats(call)
+
+    private var chat: SessionChat? = null
+    private val onChat: () -> Unit = { onChatChanged() }
     private val follower = ReplyFollower()
-    private val lock = Mutex()
     private val sendLock = Mutex()
     private var newSpace = "plan"
     private var newScope: String? = null
     private var newAssistant = false
+    private var newAsk = false
+    private var newIncognito = false
     private var config = VoiceConfig()
     private var sendTimer: Job? = null
+    private var confirmTimer: Job? = null
+    private var generation = 0
+    private var inFlight = 0
+    private var awaitingAnswer = false
+    /** Notes said before the session existed, for its chat once it does. */
+    private val unplaced = mutableListOf<String>()
 
     private val machine: LiveChatMachine = LiveChatMachine(object : LiveEffects {
         override fun startListening() = device.startDictating()
         override fun stopListening() = device.stopListening()
         override fun speak(text: String, utteranceId: String) = device.speak(text, utteranceId)
         override fun stopSpeaking() = device.stopSpeaking()
-        override fun startBargeInWatch() = device.startBargeInWatch()
+        override fun startBargeInWatch(strict: Boolean) = device.startBargeInWatch(strict)
         override fun stopBargeInWatch() = device.stopBargeInWatch()
         override fun send(text: String) = sendNow(text)
         override fun stopSession() = stopSessionNow()
@@ -77,6 +93,22 @@ class LiveChat(
             sendTimer?.cancel()
             sendTimer = null
         }
+        override fun startConfirmTimer(ms: Long) {
+            confirmTimer?.cancel()
+            confirmTimer = scope.launch {
+                delay(ms)
+                confirmTimer = null
+                machine.confirmOver()
+                sync()
+            }
+        }
+        override fun cancelConfirmTimer() {
+            confirmTimer?.cancel()
+            confirmTimer = null
+        }
+        override fun note(text: String) {
+            chat?.note(text) ?: run { unplaced += text }
+        }
     }) { p ->
         val keepsPartial = p == LivePhase.LISTENING || p == LivePhase.WAITING
         _ui.update { it.copy(phase = p, partial = if (keepsPartial) it.partial else "") }
@@ -91,37 +123,52 @@ class LiveChat(
     /** Talks live in the session [id]. */
     fun startInSession(id: String) = begin(LiveUi(active = true, session = id))
 
-    /** Listens for the first thing to say, which starts a new session in [space] and [scopeId]. */
-    fun startNew(space: String, scopeId: String?, assistant: Boolean) {
+    /**
+     * Listens for the first thing to say, which starts a new session in [space] and [scopeId] (Plan's [assistant],
+     * from Ask Mindmill with [ask], kept nowhere with [incognito]).
+     */
+    fun startNew(space: String, scopeId: String?, assistant: Boolean, ask: Boolean = false, incognito: Boolean = false) {
         newSpace = space
         newScope = scopeId
         newAssistant = assistant
+        newAsk = ask
+        newIncognito = incognito
         begin(LiveUi(active = true, fromNew = true))
     }
 
     private fun begin(start: LiveUi) {
         if (active) end()
-        log.reset()
+        val run = ++generation
         follower.reset()
+        unplaced.clear()
+        inFlight = 0
+        awaitingAnswer = false
         _ui.value = start.copy(phase = LivePhase.LISTENING)
         scope.launch {
             config = runCatching { VoiceConfig.parse(call("voice.config", jsonOf())) }.getOrDefault(VoiceConfig())
-            if (!active) return@launch
+            if (run != generation) return@launch
             machine.language = LiveLanguage.of(config.language)
             device.configure(config.rate, config.locale(), config.voice)
             (device as? AndroidKeylessDevice)?.detectLanguages = if (config.followsPhone) DETECTED else emptyList()
             device.begin()
-            start.session?.let { fetch(it) }
+            start.session?.let { attach(it, fromStart = false) }
+            if (run != generation) return@launch
             machine.start()
+            onChatChanged()
             sync()
         }
     }
 
     fun end() {
         if (!_ui.value.active) return
+        generation++
         machine.end()
         device.finish()
         follower.reset()
+        sendTimer?.cancel()
+        confirmTimer?.cancel()
+        detach()
+        unplaced.clear()
         _ui.update { it.copy(active = false, phase = LivePhase.IDLE, partial = "", draft = "", working = false) }
     }
 
@@ -129,10 +176,13 @@ class LiveChat(
     fun handedOver() = _ui.update { it.copy(fromNew = false) }
 
     /** The stop button while it speaks: stop talking and listen. */
-    fun stopSpeaking() { machine.bargeIn(); sync() }
+    fun stopSpeaking() { machine.stopSpeaking(); sync() }
 
-    /** Stop Claude's work on what was said. */
+    /** Stop the session's work. */
     fun stopWork() { machine.stopWork(); sync() }
+
+    /** Carry on after another app had the audio. */
+    fun resume() { machine.resume(); sync() }
 
     /** Send what was heard now instead of waiting for the pause. */
     fun sendHeard() {
@@ -151,6 +201,25 @@ class LiveChat(
 
     private fun sync() = _ui.update { it.copy(draft = machine.draft, working = machine.working) }
 
+    private suspend fun attach(id: String, fromStart: Boolean) {
+        val c = chats.acquire(id)
+        chat = c
+        c.addListener(onChat)
+        c.fetch()
+        if (chat !== c) return
+        follower.start(if (fromStart) 0 else c.log.confirmedItems.size)
+        unplaced.forEach(c::note)
+        unplaced.clear()
+        onChatChanged()
+    }
+
+    private fun detach() {
+        val c = chat ?: return
+        chat = null
+        c.removeListener(onChat)
+        chats.release(c.id)
+    }
+
     private fun stopSessionNow() {
         val id = _ui.value.session ?: return
         scope.launch {
@@ -163,7 +232,7 @@ class LiveChat(
                     r.text("token")?.let { call("action.confirm", jsonOf("token" to it)) }
                 }.onFailure { e -> _ui.update { it.copy(notice = "Couldn't stop the session: ${(e as? Exception)?.userMessage() ?: e.message}") } }
             }
-            fetch(id)
+            chat?.takeIf { it.id == id }?.fetch()
         }
     }
 
@@ -171,63 +240,81 @@ class LiveChat(
 
     /** `session.changed` from the Mac. */
     fun onSessionChanged(id: String?) {
-        val s = _ui.value.session ?: return
-        if (active && id == s) scope.launch { fetch(s) }
+        val c = chat ?: return
+        if (active && id == c.id) scope.launch { c.fetch() }
     }
 
+    /**
+     * Sends what was said, one at a time so more said while a new session is being made goes to that session. In a
+     * session it shows in the chat at once, before it goes.
+     */
     private fun sendNow(text: String) {
-        scope.launch { sendLock.withLock { sendInTurn(text) } }
-    }
-
-    /** One at a time, so more said while the session is still being made goes to that session. */
-    private suspend fun sendInTurn(text: String) {
-        if (!active) return
-        val id = _ui.value.session
-        try {
-            if (id == null) {
-                follower.begin(0)
-                val r = call("session.new", jsonOf(
-                    "space" to newSpace, "scope" to newScope, "message" to text, "spoken" to true,
-                    "assistant" to (if (newAssistant) true else null),
-                ))
-                val made = r.text("id") ?: throw IllegalStateException("The Mac didn't start a session.")
-                if (!active) return
-                _ui.update { it.copy(session = made) }
-                follower.sent()
-                fetch(made)
-            } else {
-                follower.begin(log.since)
-                call("session.send", jsonOf("id" to id, "text" to text, "spoken" to true))
-                follower.sent()
-                fetch(id)
+        inFlight++
+        awaitingAnswer = true
+        val shown = chat?.let { it to it.queue(text, spoken = true) }
+        scope.launch {
+            sendLock.withLock {
+                try {
+                    val target = shown ?: chat?.let { it to it.queue(text, spoken = true) }
+                    if (target != null) target.first.deliver(target.second, text, spoken = true)
+                    else startSession(text)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    awaitingAnswer = false
+                    if (active) {
+                        _ui.update { it.copy(notice = "Not sent: ${e.userMessage()}") }
+                        if (chat == null) machine.giveBack(text)
+                        machine.failed(LivePhrases.notSent(machine.language))
+                    }
+                } finally {
+                    inFlight--
+                    onChatChanged()
+                    sync()
+                }
             }
-        } catch (e: Exception) {
-            follower.reset()
-            _ui.update { it.copy(notice = "Not sent: ${e.userMessage()}") }
-            machine.failed(LivePhrases.notSent(machine.language))
-            sync()
         }
     }
 
-    private suspend fun fetch(id: String) = lock.withLock {
-        try {
-            val since = log.since
-            val r = call("session.get", jsonOf("id" to id, "since" to since))
-            if (log.apply(r, since)) log.apply(call("session.get", jsonOf("id" to id, "since" to 0)), 0)
-        } catch (_: Exception) {
-            return@withLock
+    private suspend fun startSession(text: String) {
+        if (!active) return
+        val r = call("session.new", jsonOf(
+            "space" to newSpace, "scope" to newScope, "message" to text, "spoken" to true,
+            "assistant" to (if (newAssistant) true else null),
+            "ask" to (if (newAsk) true else null),
+            "incognito" to (if (newIncognito) true else null),
+        ))
+        val made = r.text("id") ?: throw IllegalStateException("The Mac didn't start a session.")
+        if (!active) return
+        _ui.update { it.copy(session = made) }
+        attach(made, fromStart = true)
+    }
+
+    /** The transcript changed: speak what is new, in order, and tell the machine whether the session works. */
+    private fun onChatChanged() {
+        if (!active) return
+        val c = chat ?: run {
+            machine.sessionWorking(inFlight > 0)
+            return
         }
-        if (!active || _ui.value.session != id || !follower.following) return@withLock
-        val update = follower.follow(log.items, log.busy)
-        update.say.forEach { item ->
-            val said = if (item.role == "error") item.text.lineSequence().firstOrNull().orEmpty().ifBlank { LivePhrases.problem(machine.language) }
-            else SpokenText.of(item.text, machine.language)
-            machine.reply(said)
+        if (!follower.following) return
+        val replies = follower.follow(c.log.confirmedItems)
+        val language = machine.language
+        replies.forEach { r ->
+            val item = r.item
+            val said = if (item.role == "error") {
+                item.body.lineSequence().firstOrNull()?.trim().orEmpty().ifBlank { LivePhrases.problem(language) }
+            } else SpokenText.of(item.body, language)
+            val about = if (r.about.isEmpty()) "" else LivePhrases.about(r.about.map(Sender::name), language) + " "
+            machine.reply(about + said)
         }
-        if (update.done) {
-            if (!follower.spokeAny && update.say.isEmpty() && machine.working) machine.reply(LivePhrases.noAnswer(machine.language))
-            machine.turnDone()
+        if (replies.isNotEmpty()) awaitingAnswer = false
+        val busy = inFlight > 0 || c.log.busy || c.log.queued > 0
+        if (!busy && awaitingAnswer) {
+            awaitingAnswer = false
+            machine.notice(LivePhrases.noAnswer(language))
         }
+        machine.sessionWorking(busy)
         sync()
     }
 
@@ -259,13 +346,13 @@ class LiveChat(
 
     override fun utteranceDone(utteranceId: String) { machine.utteranceDone(utteranceId); sync() }
 
-    override fun userStartedTalking() { machine.bargeIn(); sync() }
+    override fun userStartedTalking() { machine.soundWhileSpeaking(); sync() }
 
     override fun deviceProblem(message: String) = _ui.update { it.copy(notice = message) }
 
     override fun focusLost() { machine.pause(); sync() }
 
-    override fun focusGained() = machine.resume()
+    override fun focusGained() { machine.resume(); sync() }
 
     private companion object {
         /** What live chat tells apart when the language follows the phone. */

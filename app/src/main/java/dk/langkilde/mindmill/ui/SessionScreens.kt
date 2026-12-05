@@ -14,6 +14,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.material.icons.filled.Unarchive
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -75,13 +76,13 @@ fun SessionsScreen(nav: Nav, mode: Mode) {
         .filter { query.isBlank() || it.title.contains(query.trim(), ignoreCase = true) }
     val scopes = app.connection.hello?.scopes.orEmpty().map { it.id to it.title }
     val grouped = if (mode == Mode.BUILD) SessionGroups.build(all, scopes) else SessionGroups.plan(all)
-    val toggle: (SessionInfo) -> Unit = { s -> SessionArchive.toggle(app, scope, s.id, s.title, !s.archived) }
+    val toggle: (SessionInfo) -> Unit = { s -> SessionArchive.toggle(app, scope, s.id, s.title, !s.archived, incognito = s.incognito) }
     val open: (SessionInfo) -> Unit = { s -> openSession(app, scope, nav, s) }
 
     RefreshList(state.refreshing, retry) {
         item(key = "head") {
             ChipFlow(Modifier.padding(top = 4.dp)) {
-                Button(onClick = { nav.go(Screen.NewSession(mode.id)) }) { Text("New session") }
+                Button(onClick = { nav.go(Screen.NewSession(mode.id, ask = false)) }) { Text("New session") }
             }
             if (fromMac.size > 8 || query.isNotBlank()) {
                 SearchField(query, { query = it }, "Search sessions", Modifier.padding(top = 4.dp))
@@ -184,7 +185,11 @@ private fun SessionRowView(s: SessionInfo, indent: Int, nav: Nav, onOpen: () -> 
             swipe.snapTo(SwipeToDismissBoxValue.Settled)
         }
     }
-    val action = if (s.archived) "Unarchive" else "Archive"
+    val action = when {
+        s.archived -> "Unarchive"
+        s.incognito -> "Delete"
+        else -> "Archive"
+    }
     SwipeToDismissBox(
         state = swipe,
         backgroundContent = {
@@ -209,7 +214,10 @@ private fun SessionRowView(s: SessionInfo, indent: Int, nav: Nav, onOpen: () -> 
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text(s.title, style = MaterialTheme.typography.bodyLarge)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (s.incognito) IncognitoMark(Modifier.padding(end = 6.dp).size(18.dp))
+                                Text(s.title, style = MaterialTheme.typography.bodyLarge)
+                            }
                             val subtitle = listOf(
                                 if (s.needsYou || s.state in setOf("working", "idle")) "" else SessionGroups.stateTitle(s.state).takeIf { s.state.isNotBlank() }.orEmpty(),
                                 s.factoryText?.let { "Factory: $it" }.orEmpty(),
@@ -257,12 +265,21 @@ private fun SessionChips(s: SessionInfo, modifier: Modifier = Modifier) {
     }
 }
 
+/** Marks an incognito session, of which nothing is kept. */
+@Composable
+fun IncognitoMark(modifier: Modifier = Modifier) {
+    Icon(Icons.Default.VisibilityOff, contentDescription = "Incognito", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = modifier)
+}
+
 @Composable
 fun SessionChatScreen(nav: Nav, id: String, title: String) {
     var sessionTitle by remember(id) { mutableStateOf(title) }
     ChatPane(id, emptyText = "No messages yet.", onTitle = { sessionTitle = it }) { s ->
         Column {
-            Text(sessionTitle, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(vertical = 4.dp))
+            Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (s?.incognito == true) IncognitoMark(Modifier.padding(end = 8.dp).size(20.dp))
+                Text(sessionTitle, style = MaterialTheme.typography.titleMedium)
+            }
             if (s != null) {
                 SessionChips(s, Modifier.padding(bottom = 4.dp))
                 s.landing?.takeIf { s.space == "build" }?.detail?.takeIf { it.isNotBlank() }?.let {

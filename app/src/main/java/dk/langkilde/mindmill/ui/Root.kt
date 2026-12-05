@@ -119,6 +119,8 @@ import dk.langkilde.mindmill.R
 import dk.langkilde.mindmill.remote.ConnectionState
 import dk.langkilde.mindmill.remote.PairingInvite
 import dk.langkilde.mindmill.remote.LaunchState
+import dk.langkilde.mindmill.remote.RestartState
+import dk.langkilde.mindmill.remote.canRestartMindmill
 import dk.langkilde.mindmill.remote.canStartMindmill
 import dk.langkilde.mindmill.remote.macName
 import dk.langkilde.mindmill.remote.message
@@ -266,8 +268,8 @@ fun BrandMark(modifier: Modifier = Modifier, mono: Boolean = false, tint: Color 
 }
 
 /**
- * The menu (the drawer) on the left, then back when there is something to go back to, the screen's headline, and
- * Ask Mindmill at the far right. A session's own menu sits just before Ask Mindmill.
+ * Back on the left when there is something to go back to, otherwise the menu (the drawer); then the screen's
+ * headline, and Ask Mindmill at the far right. A session's own menu sits just before Ask Mindmill.
  */
 @Composable
 private fun TopBar(navigator: Navigator, openDrawer: (() -> Unit)?) {
@@ -279,11 +281,10 @@ private fun TopBar(navigator: Navigator, openDrawer: (() -> Unit)?) {
         Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp, top = 6.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (openDrawer != null) {
-            IconButton(onClick = openDrawer) { Icon(Icons.Default.Menu, contentDescription = "Open navigation") }
-        }
         if (up) {
             IconButton(onClick = { navigator.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
+        } else if (openDrawer != null) {
+            IconButton(onClick = openDrawer) { Icon(Icons.Default.Menu, contentDescription = "Open navigation") }
         }
         val isStart = !up && current == NavState.startOf(ctx.mode)
         val title = ctx.sections.firstOrNull { !up && it.screen(ctx.mode, ctx.kbSections) == current }?.title
@@ -327,6 +328,7 @@ private fun SessionMenu(s: Screen.SessionChat, go: (Screen) -> Unit) {
     }
     val session = loaded.value
     val archived = SessionArchive.overrides[s.id] ?: session?.bool("archived") ?: s.archived
+    val incognito = session?.string("keeping") == "incognito" || session?.bool("incognito") == true
     val build = session?.string("space") == "build"
     val sessionScope = session?.string("scope")
     Box {
@@ -337,8 +339,8 @@ private fun SessionMenu(s: Screen.SessionChat, go: (Screen) -> Unit) {
                 HorizontalDivider()
             }
             DropdownMenuItem(
-                text = { Text(if (archived) "Unarchive" else "Archive") },
-                onClick = { open = false; SessionArchive.toggle(app, scope, s.id, s.title, !archived) },
+                text = { Text(if (archived) "Unarchive" else if (incognito) "Delete" else "Archive") },
+                onClick = { open = false; SessionArchive.toggle(app, scope, s.id, s.title, !archived, incognito = incognito) },
             )
             DropdownMenuItem(
                 text = { Text("Show on the Mac") },
@@ -482,7 +484,7 @@ fun Screen.title(): String = when (this) {
     is Screen.Sessions -> "Sessions"
     Screen.Voice -> "Voice"
     Screen.More -> "More"
-    is Screen.NewSession -> "New session"
+    is Screen.NewSession -> if (ask) "Ask Mindmill" else "New session"
     is Screen.Facts -> if (proposed) "Proposed facts" else sectionTitle(section)
     is Screen.Followups -> "Follow-ups"
     Screen.Meetings -> "Meetings"
@@ -577,13 +579,20 @@ object SessionArchive {
         }
     }
 
-    /** Archives or restores [id] and says so at the bottom, with Undo. */
-    fun toggle(app: dk.langkilde.mindmill.MindmillApp, scope: kotlinx.coroutines.CoroutineScope, id: String, title: String, archive: Boolean) {
+    /**
+     * Archives or restores [id] and says so at the bottom, with Undo. Archiving an [incognito] session deletes it, so
+     * there is nothing to undo.
+     */
+    fun toggle(
+        app: dk.langkilde.mindmill.MindmillApp, scope: kotlinx.coroutines.CoroutineScope, id: String, title: String, archive: Boolean,
+        incognito: Boolean = false,
+    ) {
         scope.launch {
             try {
                 set(app, id, archive)
                 val undo: () -> Unit = { toggle(app, scope, id, title, !archive) }
-                app.done(if (archive) "Archived “$title”." else "Restored “$title”.", "Undo", undo)
+                if (archive && incognito) app.done("Deleted “$title”.")
+                else app.done(if (archive) "Archived “$title”." else "Restored “$title”.", "Undo", undo)
             } catch (e: Exception) {
                 app.done(e.userMessage(), error = true)
             }
@@ -629,17 +638,39 @@ private fun rememberStructure(): AppStructure {
 
 /**
  * How the connection is, in the layout: quiet while connecting, a countdown while retrying, reasons and tips when stuck.
- * While Mindmill restarts on another instance, or starts after the phone asked, it says that instead.
+ * While Mindmill restarts (on another instance, or because the phone asked), or starts after the phone asked, it says
+ * that instead; how restarting went shows here too, connected or not.
  */
 @Composable
 fun ConnectionBanner(conn: ConnectionState) {
     val app = LocalApp.current
     val switching by app.connection.switching.collectAsState()
     val launch by app.connection.launch.collectAsState()
+    val restart by app.connection.restart.collectAsState()
+    val pairings by app.connection.pairings.collectAsState()
     val mac = conn.macName ?: app.connection.pairedMacName ?: "the Mac"
     switching?.let {
         ProgressLine("Switching to ${it.name}: Mindmill restarts on $mac, and the phone reconnects by itself.")
         return
+    }
+    val dismissRestart = { app.connection.dismissRestart() }
+    when (val r = restart) {
+        is RestartState.Asking -> {
+            ProgressLine("Asking ${r.macName} to restart Mindmill…")
+            return
+        }
+        is RestartState.Restarting -> {
+            ProgressLine("Restarting Mindmill on ${r.macName}. The phone reconnects by itself…")
+            return
+        }
+        is RestartState.Unsaved -> NoticeBar(
+            "Mindmill on ${r.macName} didn't restart: ${r.reason.trimEnd().removeSuffix(".")}. Restarting anyway loses those changes.",
+            Modifier.padding(vertical = 4.dp),
+            actionLabel = "Restart anyway", onAction = { app.connection.restartMac(force = true) }, onDismiss = dismissRestart,
+        )
+        is RestartState.Failed -> NoticeBar(r.message, Modifier.padding(vertical = 4.dp), error = true, onDismiss = dismissRestart)
+        is RestartState.Done -> NoticeBar("Mindmill restarted on ${r.macName}.", Modifier.padding(vertical = 4.dp), onDismiss = dismissRestart)
+        RestartState.Idle -> Unit
     }
     if (conn is ConnectionState.Connected) return
     when (val l = launch) {
@@ -666,9 +697,12 @@ fun ConnectionBanner(conn: ConnectionState) {
         )
         is ConnectionState.Reconnecting -> {
             val left = secondsUntil(conn.retryAtMillis)
+            val stuck = canRestartMindmill(pairings.active, conn)
             NoticeBar(
                 conn.problem.message(conn.macName) + if (left > 0) " Retrying in ${left}s." else " Retrying…",
-                Modifier.padding(vertical = 4.dp), actionLabel = "Retry now", onAction = { app.connection.retryNow() },
+                Modifier.padding(vertical = 4.dp),
+                actionLabel = if (stuck) "Restart Mindmill" else "Retry now",
+                onAction = { if (stuck) app.connection.restartMac() else app.connection.retryNow() },
             )
         }
         is ConnectionState.Unreachable -> UnreachableCard(conn)
@@ -686,14 +720,20 @@ fun MacClosedCard(conn: ConnectionState.MacClosed, modifier: Modifier = Modifier
     val app = LocalApp.current
     val launch by app.connection.launch.collectAsState()
     val asking = launch is LaunchState.Asking
+    val stuck = conn.notAnswering && conn.canStart
     Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RoundedCornerShape(12.dp), modifier = modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         Column(Modifier.padding(14.dp)) {
             Text(
-                if (conn.declined || !conn.canStart) "Not connected to ${conn.macName}" else "Mindmill is closed on ${conn.macName}",
+                when {
+                    stuck -> "Mindmill doesn't answer on ${conn.macName}"
+                    conn.declined || !conn.canStart -> "Not connected to ${conn.macName}"
+                    else -> "Mindmill is closed on ${conn.macName}"
+                },
                 style = MaterialTheme.typography.titleSmall,
             )
             Text(
                 when {
+                    stuck -> "It may be stuck, or closed. Restart it from here, or quit it on ${conn.macName} and open it again."
                     !conn.canStart -> "Mindmill isn't running there. Open it on ${conn.macName}, and the phone connects by itself."
                     conn.declined -> "Mindmill is closed there. Start it from here, or open it on ${conn.macName} and the phone connects by itself."
                     else -> "Start it on ${conn.macName} from here?"
@@ -701,11 +741,15 @@ fun MacClosedCard(conn: ConnectionState.MacClosed, modifier: Modifier = Modifier
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 2.dp),
             )
             ChipFlow(Modifier.padding(top = 10.dp)) {
-                if (conn.canStart) {
+                if (stuck) {
+                    RestartMindmillButton(outlined = false, short = true)
+                    OutlinedButton(enabled = !asking, onClick = { app.connection.startMac() }) { Text(if (asking) "Starting…" else "Start Mindmill") }
+                    OutlinedButton(onClick = { app.connection.connectNow() }) { Text("Connect") }
+                } else if (conn.canStart) {
                     Button(enabled = !asking, onClick = { app.connection.startMac() }) { Text(if (asking) "Starting…" else "Start Mindmill") }
                     if (!conn.declined) OutlinedButton(enabled = !asking, onClick = { app.connection.declineStart() }) { Text("Not now") }
                 }
-                if (conn.declined || !conn.canStart) OutlinedButton(onClick = { app.connection.connectNow() }) { Text("Connect") }
+                if (!stuck && (conn.declined || !conn.canStart)) OutlinedButton(onClick = { app.connection.connectNow() }) { Text("Connect") }
             }
         }
     }
@@ -719,6 +763,29 @@ private fun ProgressLine(text: String) {
             text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(start = 8.dp),
         )
+    }
+}
+
+/**
+ * "Restart Mindmill on <Mac>" ([short]: "Restart Mindmill"): through Mindmill while it answers, else the Mac's launcher;
+ * how it goes shows in [ConnectionBanner].
+ */
+@Composable
+fun RestartMindmillButton(outlined: Boolean = true, short: Boolean = false) {
+    val app = LocalApp.current
+    val restart by app.connection.restart.collectAsState()
+    val pairings by app.connection.pairings.collectAsState()
+    val mac = pairings.active?.macName ?: return
+    val busy = restart is RestartState.Asking || restart is RestartState.Restarting
+    val label = when (restart) {
+        is RestartState.Asking -> "Asking $mac…"
+        is RestartState.Restarting -> "Restarting…"
+        else -> if (short) "Restart Mindmill" else "Restart Mindmill on $mac"
+    }
+    if (outlined) {
+        OutlinedButton(enabled = !busy, onClick = { app.connection.restartMac() }) { Text(label) }
+    } else {
+        Button(enabled = !busy, onClick = { app.connection.restartMac() }) { Text(label) }
     }
 }
 
@@ -742,6 +809,7 @@ fun StartMindmillButton(conn: ConnectionState, outlined: Boolean = true) {
 @Composable
 private fun UnreachableCard(conn: ConnectionState.Unreachable) {
     val app = LocalApp.current
+    val pairings by app.connection.pairings.collectAsState()
     var open by remember(conn.problem.kind) { mutableStateOf(true) }
     val left = secondsUntil(conn.retryAtMillis)
     Surface(
@@ -770,6 +838,7 @@ private fun UnreachableCard(conn: ConnectionState.Unreachable) {
                 }
             }
             ChipFlow(Modifier.padding(top = 4.dp, end = 8.dp)) {
+                if (canRestartMindmill(pairings.active, conn)) RestartMindmillButton(outlined = false)
                 StartMindmillButton(conn)
                 OutlinedButton(onClick = { app.connection.retryNow() }) { Text("Retry") }
             }
@@ -791,7 +860,7 @@ private fun ScreenContent(nav: Nav, screen: Screen) {
         is Screen.Sessions -> SessionsScreen(nav, Mode.of(s.space))
         Screen.Voice -> VoiceScreen(nav)
         Screen.More -> MoreScreen(nav)
-        is Screen.NewSession -> NewSessionScreen(nav, Mode.of(s.space))
+        is Screen.NewSession -> NewSessionScreen(nav, Mode.of(s.space), ask = s.ask)
         is Screen.Facts -> FactsScreen(nav, s.proposed, s.section)
         is Screen.Followups -> FollowupsScreen(s.filter)
         Screen.Meetings -> MeetingsScreen(nav)

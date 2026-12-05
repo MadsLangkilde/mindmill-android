@@ -8,7 +8,10 @@ import dk.langkilde.mindmill.remote.obj
 import dk.langkilde.mindmill.remote.string
 import dk.langkilde.mindmill.remote.text
 import dk.langkilde.mindmill.remote.userMessage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -16,10 +19,13 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import java.util.Locale
 
-/** The Mac side of a conversation: `voice.*` methods. */
 /** A session live voice starts with the first thing the user asks (`voice.start` with `newSession`). */
-data class NewSessionSpec(val space: String, val assistant: Boolean)
+data class NewSessionSpec(val space: String, val assistant: Boolean, val ask: Boolean = false, val incognito: Boolean = false)
 
+/** What `voice.say` answered: the [turn] the reply comes under, and [queued] when it waits for the answer under way (null from older Macs). */
+data class SayResult(val turn: String?, val queued: Boolean? = null)
+
+/** The Mac side of a conversation: `voice.*` methods. */
 interface VoiceRemote {
     suspend fun config(): VoiceConfig
     /**
@@ -28,7 +34,7 @@ interface VoiceRemote {
      * session the first request starts.
      */
     suspend fun start(scope: String?, forceKeyless: Boolean, session: String? = null, newSession: NewSessionSpec? = null): Pair<String, VoiceEngine?>
-    suspend fun say(conversation: String, text: String): String?
+    suspend fun say(conversation: String, text: String): SayResult
     suspend fun interrupt(conversation: String)
     suspend fun end(conversation: String)
     fun sendFrame(frame: BinaryFrame): Boolean
@@ -38,7 +44,7 @@ interface VoiceRemote {
 interface DeviceEvents {
     fun partial(text: String)
     fun heard(text: String)
-    /** An utterance ended without words (only while dictating). */
+    /** An utterance ended without words. */
     fun heardNothing() {}
     /** The language the recogniser detected, as a BCP 47 tag (only when it detects one). */
     fun heardLanguage(tag: String) {}
@@ -54,12 +60,13 @@ interface KeylessDevice {
     var events: DeviceEvents?
     fun configure(rate: Float, locale: Locale, voiceHint: String?)
     fun startListening()
-    /** Recognises utterance after utterance until [stopListening], telling [DeviceEvents.heardNothing] too. */
+    /** Recognises utterance after utterance until [stopListening]. */
     fun startDictating() = startListening()
     fun stopListening()
     fun speak(text: String, utteranceId: String)
     fun stopSpeaking()
-    fun startBargeInWatch()
+    /** Watches for the user talking over the phone; [strict] once the phone took something else for them. */
+    fun startBargeInWatch(strict: Boolean = false)
     fun stopBargeInWatch()
     fun begin()
     fun finish()
@@ -73,7 +80,11 @@ interface ApiAudio {
     fun clear()
 }
 
-data class Bubble(val role: String, val text: String, val final: Boolean = true)
+/**
+ * Something said in a voice conversation: `user`, `assistant` (`assistant:<turn>` for a keyless reply), `status` (the
+ * phone's own note) or `error`. [at] orders it among the action cards.
+ */
+data class Bubble(val role: String, val text: String, val final: Boolean = true, val at: Long = 0)
 
 data class VoiceActionCard(
     val name: String,
@@ -81,7 +92,21 @@ data class VoiceActionCard(
     val speech: String,
     val token: String?,
     val data: kotlinx.serialization.json.JsonElement? = null,
+    val at: Long = 0,
 )
+
+/** The conversation in the order it happened: what was said, and the cards of what was done. */
+sealed interface VoiceEntry {
+    val at: Long
+
+    data class Said(val bubble: Bubble) : VoiceEntry {
+        override val at get() = bubble.at
+    }
+
+    data class Done(val card: VoiceActionCard) : VoiceEntry {
+        override val at get() = card.at
+    }
+}
 
 data class VoiceUi(
     val active: Boolean = false,
@@ -99,7 +124,13 @@ data class VoiceUi(
     val session: String? = null,
     /** Live voice for a new session: [session] is null until the first request starts it (`voice.session`). */
     val newSession: NewSessionSpec? = null,
-)
+) {
+    val timeline: List<VoiceEntry>
+        get() = (bubbles.map { VoiceEntry.Said(it) } + cards.map { VoiceEntry.Done(it) }).sortedBy { it.at }
+
+    /** What the voice API is saying right now, as far as it has got. */
+    val speaking: String? get() = bubbles.lastOrNull { it.role == "assistant" && !it.final }?.text
+}
 
 /**
  * One voice conversation with the Mac. Picks the engine (`api` streams audio through the Mac's relay, `keyless`
@@ -123,22 +154,40 @@ class VoiceConversation(
         private set
 
     private var seq = 0L
+    private var order = 0L
     private val replies = mutableMapOf<String, StringBuilder>()
+    private var confirmTimer: Job? = null
 
     /** Live voice in a session lost its voice API: the app carries on with on-phone live chat in the session, and shows why. */
     var onSessionFallback: ((session: String, why: String) -> Unit)? = null
     /** The same for live voice whose new session hadn't started yet: on-phone live chat starts it instead. */
     var onNewSessionFallback: ((spec: NewSessionSpec, why: String) -> Unit)? = null
 
-    val machine = KeylessVoiceMachine(object : KeylessEffects {
+    val machine: KeylessVoiceMachine = KeylessVoiceMachine(object : KeylessEffects {
         override fun startListening() = device.startListening()
         override fun stopListening() = device.stopListening()
         override fun speak(text: String, utteranceId: String) = device.speak(text, utteranceId)
         override fun stopSpeaking() = device.stopSpeaking()
-        override fun startBargeInWatch() = device.startBargeInWatch()
+        override fun startBargeInWatch(strict: Boolean) = device.startBargeInWatch(strict)
         override fun stopBargeInWatch() = device.stopBargeInWatch()
-        override fun say(text: String) = sendSay(text)
+        override fun say(text: String, request: Int) {
+            add(Bubble("user", text))
+            sendSay(text, request)
+        }
         override fun interrupt() = sendInterrupt()
+        override fun startConfirmTimer(ms: Long) {
+            confirmTimer?.cancel()
+            confirmTimer = scope.launch {
+                delay(ms)
+                confirmTimer = null
+                machine.confirmOver()
+            }
+        }
+        override fun cancelConfirmTimer() {
+            confirmTimer?.cancel()
+            confirmTimer = null
+        }
+        override fun note(text: String) = add(Bubble("status", text))
     }) { s -> if (engine == VoiceEngine.KEYLESS) _ui.update { it.copy(phase = phaseTitle(s), paused = s == KeylessState.PAUSED) } }
 
     init {
@@ -153,6 +202,7 @@ class VoiceConversation(
             val (conv, picked) = remote.start(scopeId, forceKeyless = keylessOnly, session = session, newSession = newSession)
             conversation = conv
             engine = if (keylessOnly) VoiceEngine.KEYLESS else picked ?: config.engine
+            machine.language = LiveLanguage.of(config.language)
             device.configure(config.rate, config.locale(), config.voice)
             device.begin()
             _ui.value = VoiceUi(active = true, engine = engine, engineLabel = engineLabel(), conversation = conv, session = session, newSession = newSession)
@@ -170,6 +220,7 @@ class VoiceConversation(
         val conv = conversation ?: run { _ui.update { it.copy(starting = false) }; return }
         conversation = null
         machine.end()
+        confirmTimer?.cancel()
         apiAudio.stopStreaming()
         apiAudio.clear()
         device.finish()
@@ -180,7 +231,7 @@ class VoiceConversation(
     /** The stop button: barge in without saying anything. */
     fun stopSpeaking() {
         when (engine) {
-            VoiceEngine.KEYLESS -> machine.bargeIn()
+            VoiceEngine.KEYLESS -> machine.stopSpeaking()
             VoiceEngine.API -> { apiAudio.clear(); sendInterrupt() }
         }
     }
@@ -215,29 +266,31 @@ class VoiceConversation(
                     speech = data.string("speech").orEmpty(),
                     token = data.string("token") ?: d.string("token"),
                     data = data["data"]?.takeIf { it !is kotlinx.serialization.json.JsonNull },
+                    at = ++order,
                 )
                 _ui.update { it.copy(cards = it.cards + card) }
             }
             "voice.error" -> {
                 val message = data.string("message") ?: "Something went wrong."
-                if (engine == VoiceEngine.KEYLESS) machine.announce(message) else _ui.update { it.copy(notice = message) }
+                if (engine == VoiceEngine.KEYLESS) {
+                    add(Bubble("error", message))
+                    machine.announce(message)
+                } else _ui.update { it.copy(notice = message) }
             }
             "voice.transcript" -> {
                 val role = data.string("role") ?: "assistant"
                 val text = data.string("text") ?: return
                 val final = data.bool("final") ?: true
-                if (role == "user" && !final) {
-                    _ui.update { it.copy(partial = text) }
-                } else _ui.update { u ->
-                    val last = u.bubbles.lastOrNull()
-                    val list = if (last != null && last.role == role && !last.final) u.bubbles.dropLast(1) else u.bubbles
-                    u.copy(bubbles = list + Bubble(role, text, final), partial = "")
-                }
+                if (role == "user" && !final) _ui.update { it.copy(partial = text) }
+                else _ui.update { it.copy(bubbles = transcribed(it.bubbles, role, text, final), partial = if (role == "user") "" else it.partial) }
             }
             "voice.state" -> if (engine == VoiceEngine.API) {
                 _ui.update { it.copy(phase = (data.string("state") ?: "").replaceFirstChar { c -> c.uppercase() }) }
             }
-            "voice.clear" -> if (engine == VoiceEngine.API) apiAudio.clear()
+            "voice.clear" -> if (engine == VoiceEngine.API) {
+                apiAudio.clear()
+                _ui.update { u -> u.copy(bubbles = u.bubbles.map { if (it.role == "assistant" && !it.final) it.copy(final = true) else it }) }
+            }
             "voice.fallback" -> fallBack(data.string("speech").orEmpty(), fallbackNotice(data.string("reason"), data.string("message")))
         }
     }
@@ -249,16 +302,21 @@ class VoiceConversation(
         apiAudio.play(frame.payload)
     }
 
-    override fun partial(text: String) = _ui.update { it.copy(partial = text) }
+    override fun partial(text: String) {
+        _ui.update { it.copy(partial = text) }
+        if (engine == VoiceEngine.KEYLESS) machine.partial(text)
+    }
 
     override fun heard(text: String) {
-        if (text.isNotBlank()) _ui.update { it.copy(bubbles = it.bubbles + Bubble("user", text), partial = "") }
+        _ui.update { it.copy(partial = "") }
         machine.heard(text)
     }
 
+    override fun heardNothing() = machine.heardNothing()
+
     override fun utteranceDone(utteranceId: String) = machine.utteranceDone(utteranceId)
 
-    override fun userStartedTalking() = machine.bargeIn()
+    override fun userStartedTalking() = machine.soundWhileSpeaking()
 
     override fun deviceProblem(message: String) = _ui.update { it.copy(notice = message) }
 
@@ -303,6 +361,7 @@ class VoiceConversation(
             apiAudio.clear()
         }
         engine = VoiceEngine.KEYLESS
+        machine.language = LiveLanguage.of(config.language)
         _ui.update { it.copy(engine = engine, engineLabel = engineLabel(), notice = notice) }
         if (machine.state == KeylessState.IDLE || machine.state == KeylessState.PAUSED) machine.start()
         if (speech.isNotBlank()) machine.announce(speech)
@@ -315,13 +374,16 @@ class VoiceConversation(
         }
     }
 
-    private fun sendSay(text: String) {
+    private fun sendSay(text: String, request: Int) {
         val conv = conversation ?: return
         scope.launch {
             try {
-                remote.say(conv, text)?.let { if (conversation == conv) machine.turnStarted(it) }
+                val r = remote.say(conv, text)
+                if (conversation == conv) machine.turnStarted(request, r.turn, r.queued)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                if (conversation == conv) machine.announce(e.userMessage())
+                if (conversation == conv) machine.sayFailed(request, e.userMessage())
             }
         }
     }
@@ -334,9 +396,30 @@ class VoiceConversation(
     private fun showReply(turn: String, text: String, final: Boolean) {
         _ui.update { u ->
             val i = u.bubbles.indexOfLast { it.role == "assistant:$turn" }
-            val b = Bubble("assistant:$turn", text, final)
-            u.copy(bubbles = if (i >= 0) u.bubbles.toMutableList().also { it[i] = b } else u.bubbles + b)
+            u.copy(bubbles = if (i >= 0) u.bubbles.toMutableList().also { it[i] = it[i].copy(text = text, final = final) }
+                else u.bubbles + Bubble("assistant:$turn", text, final, ++order))
         }
+    }
+
+    private fun add(b: Bubble) = _ui.update { it.copy(bubbles = it.bubbles + b.copy(at = ++order)) }
+
+    /**
+     * A `voice.transcript` into the bubbles: a reply in progress grows in its own bubble until it is final (or cut
+     * off by `voice.clear`); the user's final words that arrive once the reply to them has begun go before it.
+     */
+    private fun transcribed(bubbles: List<Bubble>, role: String, text: String, final: Boolean): List<Bubble> {
+        val list = bubbles.toMutableList()
+        val open = list.indexOfLast { it.role == role && !it.final }
+        if (open >= 0) {
+            list[open] = list[open].copy(text = text, final = final)
+            return list
+        }
+        val answering = if (role == "user") list.indexOfFirst { it.role == "assistant" && !it.final } else -1
+        if (answering < 0) return list + Bubble(role, text, final, ++order)
+        val reply = list[answering]
+        list[answering] = Bubble(role, text, final, reply.at)
+        list.add(answering + 1, reply.copy(at = ++order))
+        return list
     }
 
     private fun engineLabel() = when (engine) {
@@ -349,6 +432,7 @@ class VoiceConversation(
         KeylessState.LISTENING -> "Listening"
         KeylessState.SENDING -> "Thinking"
         KeylessState.SPEAKING -> "Speaking"
+        KeylessState.CHECKING -> "Listening"
         KeylessState.PAUSED -> "Paused"
     }
 

@@ -110,6 +110,12 @@ data class SessionInfo(
     val landing: FactoryBoard.Landing? = null,
     /** What became of a Build session's pull request once it merged or closed, and whether it offers to archive. */
     val prOutcome: dk.langkilde.mindmill.remote.PROutcome? = null,
+    /** Started from Ask Mindmill: a question, listed apart from the work sessions. */
+    val ask: Boolean = false,
+    /** Whether the user keeps it: `undecided`, `saved` or `incognito`; null for sessions without the choice. */
+    val keeping: String? = null,
+    /** Messages waiting for the turn running now. */
+    val queued: Int = 0,
 ) {
     /** "Limit · carries on 14:32", for a session a usage limit stopped. */
     fun limitText(now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()): String? =
@@ -117,6 +123,9 @@ data class SessionInfo(
 
     /** "Pixel Elements backlog · #7": where a factory session comes from. */
     val factoryText: String? get() = factoryName?.let { n -> n + (factoryItem?.let { " · #$it" } ?: "") }
+
+    /** Nothing of it is kept: archiving deletes it. */
+    val incognito: Boolean get() = keeping == "incognito"
 
     val needsYou: Boolean get() = !archived && (needsYouFlag ?: (state == "waiting" || state == "blocked"))
 
@@ -145,6 +154,9 @@ data class SessionInfo(
             resumesAt = o.double("resumesAt"),
             landing = o.obj("landing")?.let(FactoryBoard.Landing::parse)?.takeIf { it.title.isNotBlank() },
             prOutcome = dk.langkilde.mindmill.remote.PROutcome.parse(o.obj("prOutcome")),
+            ask = o.bool("ask") == true,
+            keeping = o.string("keeping") ?: if (o.bool("incognito") == true) "incognito" else null,
+            queued = o.int("queued")?.coerceAtLeast(0) ?: 0,
         )
     }
 }

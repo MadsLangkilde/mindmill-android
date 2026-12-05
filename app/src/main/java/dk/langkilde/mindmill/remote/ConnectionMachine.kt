@@ -1,5 +1,7 @@
 package dk.langkilde.mindmill.remote
 
+import dk.langkilde.mindmill.store.StoredPairing
+import kotlinx.serialization.json.JsonObject
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
@@ -7,13 +9,17 @@ import java.net.UnknownHostException
 import java.security.cert.CertificateException
 import javax.net.ssl.SSLException
 
-/** Why the phone can't talk to the Mac, in words the user can act on. */
+/**
+ * Why the phone can't talk to the Mac, in words the user can act on. [Kind.NOT_ANSWERING]: Mindmill took the
+ * connection but didn't answer it, as when it hangs.
+ */
 data class ConnectionProblem(val kind: Kind, val detail: String? = null) {
-    enum class Kind { NO_NETWORK, REFUSED, TIMEOUT, NOT_FOUND, CERTIFICATE, DROPPED, OTHER }
+    enum class Kind { NO_NETWORK, REFUSED, TIMEOUT, NOT_FOUND, CERTIFICATE, DROPPED, NOT_ANSWERING, OTHER }
 
     fun message(mac: String): String = when (kind) {
         Kind.NO_NETWORK -> "This phone is offline."
         Kind.REFUSED -> "$mac answered, but Mindmill isn't listening there."
+        Kind.NOT_ANSWERING -> "Mindmill on $mac doesn't answer."
         Kind.TIMEOUT -> "$mac didn't answer."
         Kind.NOT_FOUND -> "Can't find $mac on this network."
         Kind.CERTIFICATE -> "This isn't the Mac you paired with: its certificate changed."
@@ -29,6 +35,7 @@ data class ConnectionProblem(val kind: Kind, val detail: String? = null) {
             Kind.NO_NETWORK -> listOf("Turn on Wi-Fi or mobile data.", "Away from home, connect to Tailscale on the phone and on $mac.")
             Kind.REFUSED -> listOf(running, remote)
             Kind.CERTIFICATE -> listOf("If Mindmill was reinstalled on $mac, remove it here (More → Connection) and pair again.")
+            Kind.NOT_ANSWERING -> listOf("Mindmill may be stuck on $mac: restart it, from here or by quitting it on $mac and opening it again.")
             else -> listOf(network, running, remote)
         }
     }
@@ -57,7 +64,7 @@ data class ConnectionProblem(val kind: Kind, val detail: String? = null) {
 
         /** Of the problems seen trying every host, the one that says most about what to do. */
         fun mostTelling(problems: List<ConnectionProblem>): ConnectionProblem? {
-            val order = listOf(Kind.CERTIFICATE, Kind.REFUSED, Kind.OTHER, Kind.DROPPED, Kind.TIMEOUT, Kind.NOT_FOUND, Kind.NO_NETWORK)
+            val order = listOf(Kind.CERTIFICATE, Kind.NOT_ANSWERING, Kind.REFUSED, Kind.OTHER, Kind.DROPPED, Kind.TIMEOUT, Kind.NOT_FOUND, Kind.NO_NETWORK)
             return problems.minByOrNull { order.indexOf(it.kind) }
         }
     }
@@ -81,9 +88,11 @@ sealed interface ConnectionState {
 
     /**
      * The Mac is there but Mindmill isn't running on it (closed, or Remote off): not an error. [canStart] when the Mac's
-     * launcher can open it from the phone; [declined] once the user said not now. The phone keeps checking quietly.
+     * launcher can open it from the phone; [declined] once the user said not now. [notAnswering]: its launcher greets
+     * (or said Mindmill runs) but Mindmill didn't take the connection, so it may be stuck rather than closed. The phone
+     * keeps checking quietly.
      */
-    data class MacClosed(val macName: String, val canStart: Boolean, val declined: Boolean) : ConnectionState
+    data class MacClosed(val macName: String, val canStart: Boolean, val declined: Boolean, val notAnswering: Boolean = false) : ConnectionState
 
     data class Unauthorized(val message: String) : ConnectionState
 }
@@ -93,8 +102,95 @@ sealed interface ConnectionState {
  * on the port), or its launcher greeted. Not when the phone is offline or the certificate is wrong.
  */
 fun mindmillClosed(problem: ConnectionProblem, launcherGreets: Boolean): Boolean =
-    problem.kind != ConnectionProblem.Kind.NO_NETWORK && !problem.needsUser &&
+    problem.kind != ConnectionProblem.Kind.NO_NETWORK && problem.kind != ConnectionProblem.Kind.NOT_ANSWERING && !problem.needsUser &&
         (problem.kind == ConnectionProblem.Kind.REFUSED || launcherGreets)
+
+/**
+ * Whether to offer restarting Mindmill on [mac] where the phone can't use it: the Mac said it has a launcher, and
+ * Mindmill takes the connection without answering, or the launcher answers while Mindmill doesn't.
+ */
+fun canRestartMindmill(mac: StoredPairing?, state: ConnectionState): Boolean {
+    if (mac?.launcherPort == null) return false
+    return when (state) {
+        is ConnectionState.MacClosed -> state.notAnswering
+        is ConnectionState.Unreachable -> state.problem.kind == ConnectionProblem.Kind.NOT_ANSWERING
+        is ConnectionState.Reconnecting -> state.problem.kind == ConnectionProblem.Kind.NOT_ANSWERING
+        else -> false
+    }
+}
+
+/** What `app.restart` came to. */
+sealed interface AppRestartAnswer {
+    /** Mindmill restarts once its answer is out. */
+    data object Restarting : AppRestartAnswer
+
+    /** Mindmill didn't, because of [reason] (an entry being edited): "Restart anyway" sends `force`. */
+    data class Unsaved(val reason: String) : AppRestartAnswer
+
+    /** Not connected, or no answer in time: Mindmill may hang. */
+    data object NoAnswer : AppRestartAnswer
+
+    /** The Mac's Mindmill is older than `app.restart`. */
+    data object TooOld : AppRestartAnswer
+
+    data class Failed(val message: String) : AppRestartAnswer
+
+    companion object {
+        fun parse(o: JsonObject): AppRestartAnswer =
+            if (o.bool("restarting") == true) Restarting
+            else Unsaved(o.string("reason")?.trim()?.takeIf { it.isNotEmpty() } ?: "Mindmill on the Mac has changes that aren't saved.")
+
+        /** [wasOpen]: the connection was up when it was asked, so a closed one means Mindmill already went to restart. */
+        fun from(e: RemoteException, wasOpen: Boolean): AppRestartAnswer = when {
+            e.code == ErrorCodes.OFFLINE && wasOpen -> Restarting
+            e.isOffline -> NoAnswer
+            e.isUnknownMethod -> TooOld
+            else -> Failed(e.userMessage())
+        }
+    }
+}
+
+/** The next step of restarting Mindmill from the phone. */
+sealed interface RestartStep {
+    /** It restarts: say so and reconnect. */
+    data object Reconnect : RestartStep
+
+    /** Show [reason] and offer "Restart anyway". */
+    data class AskForce(val reason: String) : RestartStep
+
+    /** Ask the Mac's launcher with `RESTART`. */
+    data object UseLauncher : RestartStep
+
+    /** The phone can't restart it: say [message] in the layout. */
+    data class Explain(val message: String) : RestartStep
+}
+
+/**
+ * Restarting Mindmill on a Mac (docs/remote-api.md, "Restarting Mindmill from the phone"): `app.restart` while it
+ * answers, else the launcher's `RESTART` when the Mac has one, else the user restarts it on the Mac.
+ */
+object RestartFlow {
+    fun afterApp(answer: AppRestartAnswer, hasLauncher: Boolean, mac: String): RestartStep = when (answer) {
+        AppRestartAnswer.Restarting -> RestartStep.Reconnect
+        is AppRestartAnswer.Unsaved -> RestartStep.AskForce(answer.reason)
+        else -> if (hasLauncher) RestartStep.UseLauncher else RestartStep.Explain(
+            when (answer) {
+                AppRestartAnswer.TooOld -> "Mindmill on $mac needs updating before the phone can restart it. Quit it on $mac and open it again."
+                is AppRestartAnswer.Failed -> "${answer.message} Quit Mindmill on $mac and open it again."
+                else -> "Mindmill on $mac doesn't answer, and the phone may not start it there. Quit Mindmill on $mac and open it again. " +
+                    "To restart it from the phone next time, allow it on $mac: Settings → General → In the Background."
+            },
+        )
+    }
+
+    fun afterLauncher(result: RestartResult, mac: String): RestartStep =
+        if (result.ok) RestartStep.Reconnect else RestartStep.Explain(result.message(mac))
+
+    /** What to say when Mindmill isn't back a minute after it was restarted; [neverLeft]: the old connection never closed. */
+    fun gaveUp(mac: String, neverLeft: Boolean): String =
+        if (neverLeft) "Mindmill on $mac didn't restart. Try again, or quit it on $mac and open it again."
+        else "Mindmill on $mac didn't come back within a minute. Start it from here, or open it on $mac."
+}
 
 val ConnectionState.isConnected get() = this is ConnectionState.Connected
 

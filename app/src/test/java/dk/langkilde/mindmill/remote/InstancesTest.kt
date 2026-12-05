@@ -38,6 +38,14 @@ class InstancesTest {
         )!!)
         assertEquals(InstanceRef("work", "Work"), info.instance)
         assertEquals(7879, info.launcherPort)
+        assertFalse(info.writesLiveVoice)
+    }
+
+    @Test
+    fun helloSaysWhatTheMacCanDo() {
+        val info = HelloInfo.parse(parseJsonObject("""{"name": "Studio", "features": ["liveVoiceTranscript", "queue"]}""")!!)
+        assertTrue(info.writesLiveVoice)
+        assertTrue("queue" in info.features)
     }
 
     @Test

@@ -54,12 +54,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
@@ -76,12 +78,19 @@ import dk.langkilde.mindmill.delivery.BuildLabel
 import dk.langkilde.mindmill.delivery.BuildProgress
 import dk.langkilde.mindmill.delivery.Delivery
 import dk.langkilde.mindmill.delivery.DeliveryFix
+import dk.langkilde.mindmill.delivery.Diagnosis
 import dk.langkilde.mindmill.delivery.InstallStep
 import dk.langkilde.mindmill.delivery.PreviewWebViewClient
 import dk.langkilde.mindmill.remote.BuildLog
 import dk.langkilde.mindmill.remote.BuildSource
+import dk.langkilde.mindmill.remote.ActionOutcome
+import dk.langkilde.mindmill.remote.ActionRunner
 import dk.langkilde.mindmill.remote.ConnectionState
+import dk.langkilde.mindmill.remote.canRestartMindmill
 import dk.langkilde.mindmill.remote.canStartMindmill
+import dk.langkilde.mindmill.remote.isMissingAction
+import dk.langkilde.mindmill.remote.repairTesting
+import dk.langkilde.mindmill.remote.stopTest
 import dk.langkilde.mindmill.remote.TestSources
 import dk.langkilde.mindmill.remote.TestTarget
 import dk.langkilde.mindmill.remote.bool
@@ -112,6 +121,7 @@ fun TestScreen(nav: Nav) {
     val (state, retry) = rememberLoad(scopeId, trigger = tick) {
         app.call("test.status", jsonOf("scope" to app.currentScope)).also { r ->
             app.deliveries.merge(r.objects("deliveries").mapNotNull(Delivery::parse))
+            app.reconcileBuilds(r)
             app.loadReviewCards()
         }
     }
@@ -119,21 +129,23 @@ fun TestScreen(nav: Nav) {
         steps.filterValues { it == InstallStep.NeedsPermission }.keys.forEach(app.deliveries::permissionGranted)
     }
     val checking = state.value?.bool("checking") == true
-    val building = starting.isNotEmpty() || deliveries.any { it.isBuilding || it.fix?.underway == true }
+    val mac = app.connection.pairedMacName ?: "the Mac"
+    val targets = state.value?.objects("targets").orEmpty().filter { TestTarget.forAndroid(it.string("type")) }
+    val buildable = TestTarget.list(state.value).filter { TestTarget.forAndroid(it.type) }
+    val building = starting.isNotEmpty() || deliveries.any { it.isBuilding || it.fix?.underway == true } || buildable.any { it.working != null }
     LaunchedEffect(building, checking) {
         while (building || checking) {
             delay(if (checking) 3_000 else 5_000)
             tick++
         }
     }
-    val mac = app.connection.pairedMacName ?: "the Mac"
-    val targets = state.value?.objects("targets").orEmpty().filter { TestTarget.forAndroid(it.string("type")) }
-    val buildable = TestTarget.list(state.value).filter { TestTarget.forAndroid(it.type) }
     val picks by app.buildFrom.picks.collectAsState()
     val picked = picks[scopeId.orEmpty()]
     val (sources, retrySources) = rememberLoad(scopeId) { app.testSources(scopeId).also { app.buildFrom.reconcile(scopeId, it) } }
     var detecting by remember { mutableStateOf(false) }
     var rechecking by remember { mutableStateOf(false) }
+    var repair by remember { mutableStateOf<RepairNote?>(null) }
+    var stopping by remember { mutableStateOf(emptySet<String>()) }
     val problems by app.buildProblems.collectAsState()
     val ui = rememberCoroutineScope()
     LifecycleResumeEffect(Unit) {
@@ -142,10 +154,63 @@ fun TestScreen(nav: Nav) {
     }
     val here = deliveries.filter { it.scope == null || it.scope == scopeId }
     val latest = buildable.associate { it.id to BuildProgress.latest(it.id, here) }
-    val shown = latest.values.mapNotNull { it?.id }.toSet()
+    val problem = buildable.associate { t -> t.id to problems[t.id]?.takeIf { it.appliesTo(latest[t.id]) } }
+    val onCard = buildable.associate { t -> t.id to BuildProgress.onCard(latest[t.id], problem[t.id], t.working) }
+    val shown = onCard.values.mapNotNull { it?.id }.toSet()
     val review = cards.filter { app.isForReview(it) && it.string("delivery") !in shown }
     val earlier = here.filter { it.id !in shown }
     fun fromLabel(d: Delivery) = d.session?.let { id -> sources.value?.find(id)?.let { "From ${it.label}" } ?: "From a session's version" }
+
+    fun checkAgain() {
+        rechecking = true
+        ui.launch {
+            runCatching { app.call("action.run", jsonOf("name" to "test.check", "params" to jsonOf("scope" to scopeId)), 5 * 60_000L) }
+                .onFailure { app.done(it.userMessage(), error = true) }
+            rechecking = false
+            retry()
+        }
+    }
+
+    fun fixTesting(from: String) {
+        if (repair?.running == true) return
+        repair = RepairNote(from, running = true)
+        ui.launch {
+            val runner = ActionRunner({ m, p -> app.call(m, p, REPAIR_TIMEOUT_MS) }, app.confirmations::ask)
+            repair = try {
+                val o = runner.repairTesting(scopeId)
+                when {
+                    o.isMissingAction("test.repair") ->
+                        RepairNote(from, "Update Mindmill on $mac to fix testing from the phone. Restarting Mindmill there does much the same.", error = true)
+                    o.status == ActionOutcome.Status.DONE -> RepairNote(from, o.speech.ifBlank { "Testing on $mac is fixed. Build again." })
+                    o.status == ActionOutcome.Status.CANCELLED -> null
+                    else -> RepairNote(from, o.speech.ifBlank { "Fixing testing didn't work." }, error = true)
+                }
+            } catch (e: Exception) {
+                RepairNote(from, e.userMessage(), error = true)
+            }
+            retry()
+        }
+    }
+
+    fun stop(t: TestTarget) {
+        stopping = stopping + t.id
+        ui.launch {
+            try {
+                val o = app.actions.stopTest(t.id, scopeId)
+                when {
+                    o.isMissingAction("test.stop") -> app.done("Update Mindmill on $mac to stop a build from the phone.", error = true)
+                    o.status == ActionOutcome.Status.DONE -> app.done(o.speech.ifBlank { "Stopped building ${t.title}." })
+                    o.status == ActionOutcome.Status.FAILED -> app.done(o.speech.ifBlank { "Couldn't stop building ${t.title}." }, error = true)
+                    else -> Unit
+                }
+            } catch (e: Exception) {
+                app.done(e.userMessage(), error = true)
+            }
+            stopping = stopping - t.id
+            retry()
+        }
+    }
+
     RefreshList(state.refreshing, retry) {
         item { LoadStatus(state, retry) }
         if (state.value != null) item {
@@ -158,23 +223,18 @@ fun TestScreen(nav: Nav) {
                 buildable.isNotEmpty() -> {
                     BuildFromPicker(sources, picked, retrySources) { app.buildFrom.pick(scopeId, it) }
                     buildable.forEach { t ->
-                        val d = latest[t.id]
+                        val d = onCard[t.id]
                         TargetBuildCard(
-                            t, d, d?.let { steps[it.id] }, asking = t.id in starting, askFailed = problems[t.id],
+                            t, d, d?.let { steps[it.id] }, asking = t.id in starting, problem = problem[t.id]?.message,
                             review = d?.let { cards.firstOrNull { c -> c.string("delivery") == it.id && app.isForReview(c) } },
                             from = d?.let(::fromLabel), checking = checking, nav = nav, onChanged = { tick++ },
-                        ) { app.requestTestBuild(t, scopeId, TestSources.sessionToBuild(picked, sources.value)) }
+                            stopping = t.id in stopping, repair = repair?.takeIf { it.from == t.id },
+                            onBuild = { app.requestTestBuild(t, scopeId, TestSources.sessionToBuild(picked, sources.value)) },
+                            onStop = { stop(t) }, onRepair = { fixTesting(t.id) },
+                        )
                     }
                     if (!checking && buildable.any { it.whyNot != null }) {
-                        OutlinedButton(enabled = !rechecking, onClick = {
-                            rechecking = true
-                            ui.launch {
-                                runCatching { app.call("action.run", jsonOf("name" to "test.check", "params" to jsonOf("scope" to scopeId)), 5 * 60_000L) }
-                                    .onFailure { app.done(it.userMessage(), error = true) }
-                                rechecking = false
-                                retry()
-                            }
-                        }) { Text(if (rechecking) "Checking $mac again…" else "Check $mac again") }
+                        OutlinedButton(enabled = !rechecking, onClick = ::checkAgain) { Text(if (rechecking) "Checking $mac again…" else "Check $mac again") }
                     }
                 }
                 else -> {
@@ -213,7 +273,74 @@ fun TestScreen(nav: Nav) {
                 }
             }
         }
+        item {
+            if (earlier.isEmpty() && targets.isEmpty() && findings.isEmpty()) Spacer(Modifier.size(12.dp))
+            Troubleshooting(
+                mac, repair = repair?.takeIf { it.from == TROUBLESHOOTING }, rechecking = rechecking,
+                onRepair = { fixTesting(TROUBLESHOOTING) }, onCheck = ::checkAgain,
+            )
+        }
     }
+}
+
+/** Fixing testing (`test.repair`), from a build's card or from Troubleshooting ([from]), and what the Mac said. */
+private data class RepairNote(val from: String, val text: String? = null, val error: Boolean = false, val running: Boolean = false)
+
+private const val TROUBLESHOOTING = "troubleshooting"
+
+/** Fixing testing stops what hangs and looks at the Mac's tools again, which can take a while. */
+private const val REPAIR_TIMEOUT_MS = 3 * 60_000L
+
+/**
+ * For when testing misbehaves in a way the Mac can't tell: fix testing, restart Mindmill, look at the Mac's tools
+ * again. Always on Test, folded away, and usable while the Mac doesn't answer.
+ */
+@Composable
+private fun Troubleshooting(mac: String, repair: RepairNote?, rechecking: Boolean, onRepair: () -> Unit, onCheck: () -> Unit) {
+    val app = LocalApp.current
+    val conn by app.connection.state.collectAsState()
+    val connected = conn is ConnectionState.Connected
+    MoreOptions("Troubleshooting") {
+        TroubleRow("Builds hang, fail at once, or can't find their tools.") {
+            OutlinedButton(enabled = connected && repair?.running != true, onClick = onRepair) {
+                Text(if (repair?.running == true) "Fixing testing…" else "Fix testing")
+            }
+        }
+        Text(
+            "Stops builds that hang, Gradle's background processes and dev servers on $mac, then reads its shell settings and tools again.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        RepairResult(repair)
+        TroubleRow("Nothing else helps, or $mac stops answering.") { RestartMindmillButton(outlined = true) }
+        Text(
+            "Quits Mindmill on $mac and opens it again; the phone reconnects by itself. Builds under way stop.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        TroubleRow("A tool was installed or set up since.") {
+            OutlinedButton(enabled = connected && !rechecking, onClick = onCheck) { Text(if (rechecking) "Checking $mac again…" else "Check $mac again") }
+        }
+        Text(
+            "Looks at $mac's tools and this project's set-up again.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 8.dp),
+        )
+    }
+}
+
+@Composable
+private fun TroubleRow(whenText: String, button: @Composable () -> Unit) {
+    Text(whenText, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 10.dp, bottom = 4.dp))
+    button()
+}
+
+@Composable
+private fun RepairResult(repair: RepairNote?) {
+    val r = repair ?: return
+    if (r.running) {
+        LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 6.dp))
+        return
+    }
+    r.text?.let { NoticeBar(it, Modifier.padding(vertical = 6.dp), error = r.error) }
 }
 
 /**
@@ -296,17 +423,21 @@ private fun SourceItem(label: String, full: String?, selected: Boolean, onClick:
 
 /**
  * One target, with its latest build from start to finish: built on the Mac, sent here, installed, each step ticked off
- * or saying what went wrong, and the one thing to do next. A build a session or factory made is reviewed here too.
+ * or saying what went wrong, and the one thing to do next. While it builds: what the Mac is doing and for how long,
+ * Stop and its output so far. A failed build says why and offers what fixes it. A build a session or factory made is
+ * reviewed here too.
  */
 @Composable
 private fun TargetBuildCard(
-    t: TestTarget, latest: Delivery?, step: InstallStep?, asking: Boolean, askFailed: String?, review: JsonObject?, from: String?,
-    checking: Boolean, nav: Nav, onChanged: () -> Unit, onBuild: () -> Unit,
+    t: TestTarget, latest: Delivery?, step: InstallStep?, asking: Boolean, problem: String?, review: JsonObject?, from: String?,
+    checking: Boolean, nav: Nav, onChanged: () -> Unit, stopping: Boolean, repair: RepairNote?, onBuild: () -> Unit, onStop: () -> Unit, onRepair: () -> Unit,
 ) {
     val app = LocalApp.current
     val context = LocalContext.current
     val mac = app.connection.pairedMacName ?: "the Mac"
-    val p = BuildProgress.of(t.kind, mac, latest, step, asking, askFailed)
+    val ticking = asking || t.working != null || latest?.isBuilding == true || step is InstallStep.Installing
+    val now = rememberNow(ticking)
+    val p = BuildProgress.of(t.kind, mac, latest, step, asking, problem, t.working, now)
     val blocked = t.whyNot
     var fixing by rememberSaveable(latest?.id) { mutableStateOf(false) }
     val uninstalled = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
@@ -328,6 +459,13 @@ private fun TargetBuildCard(
         )
         from?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp)) }
         if (p.steps.isNotEmpty()) Column(Modifier.padding(top = 8.dp)) { p.steps.forEach { StepRow(it) } }
+        p.note?.let { NoticeBar(it, Modifier.padding(top = 6.dp), error = true) }
+        p.diagnosis?.let { d ->
+            d.detail?.let { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 6.dp)) }
+            latest?.message?.takeIf { m -> m.isNotBlank() && m != d.title && d.detail?.contains(m) != true }?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+            }
+        }
         if (blocked != null && !checking && p.next == BuildProgress.Next.BUILD) {
             Text(
                 if (t.unavailable != null) blocked else "$blocked. Finish its set-up on $mac.",
@@ -341,18 +479,33 @@ private fun TargetBuildCard(
                 modifier = Modifier.padding(top = 6.dp))
         }
         ChipFlow(Modifier.padding(top = 8.dp)) {
-            when (p.next) {
-                BuildProgress.Next.BUILD -> if (blocked == null) Button(onClick = onBuild) { Text(if (latest == null && askFailed == null) t.buildLabel else "Build again") }
-                BuildProgress.Next.INSTALL -> latest?.let { d ->
-                    Button(onClick = { app.deliveries.install(d) }) { Text(if (p.headline == BuildProgress.Headline.NOT_INSTALLED) "Try again" else "Install") }
+            when {
+                p.isBuilding -> {
+                    if (t.working != null || latest?.isBuilding == true) {
+                        OutlinedButton(enabled = !stopping, onClick = onStop) { Text(if (stopping) "Stopping…" else "Stop") }
+                    }
+                    latest?.takeIf { it.isBuilding }?.let { d ->
+                        TextButton(onClick = { nav.go(Screen.BuildLog(d.id, d.title)) }) { Text("Show output") }
+                    }
                 }
-                BuildProgress.Next.UNINSTALL -> {
-                    if (pkg != null) Button(onClick = { uninstall(pkg) }) { Text("Uninstall the old copy") }
-                    latest?.let { d -> TextButton(onClick = { app.deliveries.install(d) }) { Text("Try again") } }
+                p.fixes.isNotEmpty() -> p.fixes.filter { it != Diagnosis.Fix.RETRY || blocked == null }.forEachIndexed { i, fix ->
+                    FixButton(fix, primary = i == 0, repairing = repair?.running == true, onBuild = onBuild, onRepair = onRepair)
                 }
-                BuildProgress.Next.OPEN -> latest?.let { d -> OpenButtons(d, nav) }
-                BuildProgress.Next.OPEN_SESSION -> latest?.fix?.let { f -> Button(onClick = { nav.go(Screen.SessionChat(f.session, f.title ?: "Session")) }) { Text("Open the session") } }
-                BuildProgress.Next.WAIT, BuildProgress.Next.ALLOW_INSTALLS -> Unit
+                else -> when (p.next) {
+                    BuildProgress.Next.BUILD -> if (blocked == null) Button(onClick = onBuild) { Text(if (latest == null) t.buildLabel else "Build again") }
+                    BuildProgress.Next.INSTALL -> latest?.let { d ->
+                        Button(onClick = { app.deliveries.install(d) }) { Text(if (p.headline == BuildProgress.Headline.NOT_INSTALLED) "Try again" else "Install") }
+                    }
+                    BuildProgress.Next.UNINSTALL -> {
+                        if (pkg != null) Button(onClick = { uninstall(pkg) }) { Text("Uninstall the old copy") }
+                        latest?.let { d -> TextButton(onClick = { app.deliveries.install(d) }) { Text("Try again") } }
+                    }
+                    BuildProgress.Next.OPEN -> latest?.let { d -> OpenButtons(d, nav) }
+                    BuildProgress.Next.OPEN_SESSION -> latest?.fix?.let { f ->
+                        Button(onClick = { nav.go(Screen.SessionChat(f.session, f.title ?: "Session")) }) { Text("Open the session") }
+                    }
+                    BuildProgress.Next.WAIT, BuildProgress.Next.ALLOW_INSTALLS -> Unit
+                }
             }
             if (p.offerFix && latest != null && !fixing) OutlinedButton(onClick = { fixing = true }) { Text("Have $mac fix it") }
             val buildAgain = p.next in setOf(BuildProgress.Next.INSTALL, BuildProgress.Next.UNINSTALL, BuildProgress.Next.OPEN, BuildProgress.Next.ALLOW_INSTALLS,
@@ -364,6 +517,7 @@ private fun TargetBuildCard(
             }
         }
         if (fixing && latest != null) FixComposer(latest, mac, onDone = { fixing = false; onChanged() })
+        RepairResult(repair)
         review?.let { ReviewBody(it, build = latest) }
     }
 }
@@ -403,6 +557,35 @@ private fun FixComposer(d: Delivery, mac: String, onDone: () -> Unit) {
             TextButton(enabled = !busy, onClick = onDone) { Text("Cancel") }
         }
     }
+}
+
+/** One fix a failed build offers: build again, fix testing on the Mac, or restart Mindmill there. */
+@Composable
+private fun FixButton(fix: Diagnosis.Fix, primary: Boolean, repairing: Boolean, onBuild: () -> Unit, onRepair: () -> Unit) {
+    when (fix) {
+        Diagnosis.Fix.RESTART -> RestartMindmillButton(outlined = !primary, short = true)
+        else -> {
+            val label = if (fix == Diagnosis.Fix.REPAIR && repairing) "Fixing testing…" else fix.label
+            val enabled = !(fix == Diagnosis.Fix.REPAIR && repairing)
+            val onClick = if (fix == Diagnosis.Fix.REPAIR) onRepair else onBuild
+            if (primary) Button(enabled = enabled, onClick = onClick) { Text(label) }
+            else OutlinedButton(enabled = enabled, onClick = onClick) { Text(label) }
+        }
+    }
+}
+
+/** The time now, once a second while [ticking]: how long a build has run, and when an install has hung. */
+@Composable
+private fun rememberNow(ticking: Boolean): Long {
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(ticking) {
+        now = System.currentTimeMillis()
+        while (ticking) {
+            delay(1_000)
+            now = System.currentTimeMillis()
+        }
+    }
+    return now
 }
 
 @Composable
@@ -450,7 +633,7 @@ private fun EarlierBuildRow(d: Delivery, step: InstallStep?, nav: Nav, from: Str
     val (words, status) = when {
         step == InstallStep.Installed || (step == null && d.state == "installed") -> "Installed" to Status.DONE
         step is InstallStep.Failed || (step == null && d.state == "sent" && d.message != null) -> "Not installed" to Status.FAILED
-        step is InstallStep.Downloading || step == InstallStep.Installing -> "Installing" to Status.RUNNING
+        step is InstallStep.Downloading || step is InstallStep.Installing -> "Installing" to Status.RUNNING
         d.isBuilding -> "Building" to Status.RUNNING
         d.hasFailed -> "Build failed" to Status.FAILED
         d.kind == "apk" -> "Built" to Status.IDLE
@@ -471,10 +654,11 @@ private fun EarlierBuildRow(d: Delivery, step: InstallStep?, nav: Nav, from: Str
             }
         }
         (step as? InstallStep.Failed)?.let { Text(it.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+        if (d.hasFailed) (d.diagnosis?.title ?: d.message)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
         if (step == InstallStep.NeedsPermission) InstallPermissionGuide(d)
         ChipFlow {
             when {
-                d.canInstall && step !is InstallStep.Downloading && step != InstallStep.Installing ->
+                d.canInstall && step !is InstallStep.Downloading && step !is InstallStep.Installing ->
                     TextButton(onClick = { app.deliveries.install(d) }) { Text(if (words == "Installed") "Install again" else "Install") }
                 !d.isBuilding && !d.hasFailed && d.kind != "apk" -> OpenButtons(d, nav)
             }
@@ -655,14 +839,33 @@ private fun PreviewImage(delivery: String, path: String, modifier: Modifier) {
 
 /**
  * What building and testing a delivery printed (`test.log`): the first error on top, then the log, monospaced and
- * selectable, starting at its end. Long lines scroll sideways inside the log, never the screen.
+ * selectable, starting at its end. While it still builds it follows the output, every 3 seconds, and stays at the end
+ * when it was there. Long lines scroll sideways inside the log, never the screen.
  */
 @Composable
 fun BuildLogScreen(delivery: String, title: String) {
     val app = LocalApp.current
-    val (state, retry) = rememberLoad(delivery) { BuildLog.parse(app.call("test.log", jsonOf("delivery" to delivery), 60_000)) }
+    val deliveries by app.deliveries.list.collectAsState()
+    var tick by remember { mutableIntStateOf(0) }
+    val (state, retry) = rememberLoad(delivery, trigger = tick) { BuildLog.parse(app.call("test.log", jsonOf("delivery" to delivery), 60_000)) }
     val log = state.value
+    val building = deliveries.any { it.id == delivery && it.isBuilding }
+    val live = log?.live == true || (log == null && building)
+    LaunchedEffect(live) {
+        while (live) {
+            delay(3_000)
+            tick++
+        }
+    }
     val mono = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+    val scroll = rememberScrollState(Int.MAX_VALUE)
+    LaunchedEffect(scroll) {
+        var lastMax = scroll.maxValue
+        snapshotFlow { scroll.maxValue }.collect { max ->
+            if (scroll.value >= lastMax - 24) scroll.scrollTo(max)
+            lastMax = max
+        }
+    }
     Column(Modifier.fillMaxSize()) {
         Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(vertical = 4.dp))
         when {
@@ -670,6 +873,13 @@ fun BuildLogScreen(delivery: String, title: String) {
             state.loading && log == null -> {
                 NoticeBar("Getting the build log from ${app.connection.pairedMacName ?: "the Mac"}…", Modifier.padding(vertical = 4.dp))
                 LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+            log?.live == true -> Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                Text(
+                    "Still building: this follows what it prints.", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 8.dp),
+                )
             }
         }
         state.error?.let { NoticeBar(it, Modifier.padding(vertical = 4.dp), actionLabel = "Try again", onAction = retry, error = true) }
@@ -685,13 +895,13 @@ fun BuildLogScreen(delivery: String, title: String) {
         }
         when {
             log == null -> Unit
-            log.log.isBlank() -> ListEmptyState("The build printed nothing.")
+            log.log.isBlank() -> ListEmptyState(if (log.live) "Nothing printed yet." else "The build printed nothing.")
             else -> Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium,
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(top = 4.dp, bottom = 8.dp)) {
                 SelectionContainer {
                     Text(
                         log.log, style = mono, softWrap = false,
-                        modifier = Modifier.verticalScroll(rememberScrollState(Int.MAX_VALUE)).horizontalScroll(rememberScrollState()).padding(12.dp),
+                        modifier = Modifier.verticalScroll(scroll).horizontalScroll(rememberScrollState()).padding(12.dp),
                     )
                 }
             }
@@ -755,6 +965,7 @@ fun ConnectionScreen(nav: Nav) {
                         } else {
                             Button(onClick = { app.connection.connectNow() }) { Text(if (c is ConnectionState.MacClosed) "Connect" else "Retry now") }
                         }
+                        if (canRestartMindmill(pairings.active, c)) RestartMindmillButton(outlined = true)
                     }
                 } else {
                     TextButton(onClick = { nav.go(Screen.RunAction("app.show", mapOf("screen" to "settings", "id" to "remote"))) }) {

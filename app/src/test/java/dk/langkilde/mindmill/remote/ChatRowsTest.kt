@@ -29,6 +29,14 @@ class ChatRowsTest {
         assertTrue(rows[3] is ChatRow.Steps)
     }
 
+    @Test fun thePhonesOwnNotesNeverFoldIntoSteps() {
+        val said = ChatItem("status", "Got it.", local = true)
+        val rows = ChatRows.group(listOf(u("Fix it"), said, tool("Read\ta"), note("Stopped."), tool("Read\tb")))
+        assertEquals(listOf("m0", "m1", "s2"), rows.map { it.key })
+        assertEquals(said, (rows[1] as ChatRow.Message).item)
+        assertEquals(3, (rows[2] as ChatRow.Steps).count)
+    }
+
     @Test fun aLimitShowsOnceEvenWhenTheReplySaidItToo() {
         val hit = "You've hit your 5-hour limit · resets 7:30pm"
         val rows = ChatRows.group(listOf(u("Go"), a(hit), ChatItem("limit", hit), a("Back again"), ChatItem("error", "Other")))

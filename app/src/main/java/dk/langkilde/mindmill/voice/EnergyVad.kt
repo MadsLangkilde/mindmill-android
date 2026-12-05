@@ -47,6 +47,16 @@ class EnergyVad(
     }
 
     companion object {
+        /**
+         * For the user talking over the phone's own speech, which may come back through the microphone: longer and
+         * louder than a word of echo, with room for the dips between syllables; [strict] after a false alarm.
+         */
+        fun overSpeech(strict: Boolean = false): EnergyVad = if (strict) {
+            EnergyVad(frameMs = 20, holdMs = 560, marginDb = 20.0, minDb = -36.0, warmupMs = 300, gapMs = 100)
+        } else {
+            EnergyVad(frameMs = 20, holdMs = 340, marginDb = 15.0, minDb = -42.0, warmupMs = 300, gapMs = 80)
+        }
+
         fun levelDb(samples: ShortArray, count: Int = samples.size): Double {
             if (count <= 0) return -96.0
             var sum = 0.0

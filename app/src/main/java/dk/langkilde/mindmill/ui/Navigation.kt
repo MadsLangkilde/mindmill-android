@@ -16,8 +16,11 @@ sealed interface Screen {
     @Serializable data class Sessions(val space: String = "plan") : Screen
     @Serializable data object Voice : Screen
     @Serializable data object More : Screen
-    /** Ask Mindmill: the description and suggestions; a session is made from the first thing written or said. */
-    @Serializable data class NewSession(val space: String = "plan") : Screen
+    /**
+     * Ask Mindmill: the description and suggestions; a session is made from the first thing written or said. [ask]:
+     * a question, kept apart from the work sessions; false for a work session started from a sessions list.
+     */
+    @Serializable data class NewSession(val space: String = "plan", val ask: Boolean = true) : Screen
     @Serializable data class Facts(val proposed: Boolean = false, val section: String = "facts") : Screen
     @Serializable data class Followups(val filter: String = "mine") : Screen
     @Serializable data object Meetings : Screen

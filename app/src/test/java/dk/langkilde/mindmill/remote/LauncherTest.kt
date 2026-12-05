@@ -28,7 +28,11 @@ class LauncherProofTest {
     @Test
     fun readsTheGreetingAndTheAnswer() {
         assertEquals("00112233445566778899aabbccddeeff", MacLauncher.parseGreeting("MINDMILL 1 00112233445566778899aabbccddeeff"))
-        assertNull(MacLauncher.parseGreeting("MINDMILL 2 00112233445566778899aabbccddeeff"))
+        assertEquals("00112233445566778899aabbccddeeff", MacLauncher.parseGreeting("MINDMILL 2 00112233445566778899aabbccddeeff"))
+        assertEquals(MacLauncher.Greeting(2, "00112233445566778899aabbccddeeff"), MacLauncher.parseGreetingLine("MINDMILL 2 00112233445566778899aabbccddeeff\r"))
+        assertEquals(1, MacLauncher.parseGreetingLine("MINDMILL 1 00112233445566778899aabbccddeeff")?.version)
+        assertNull(MacLauncher.parseGreeting("MINDMILL 0 00112233445566778899aabbccddeeff"))
+        assertNull(MacLauncher.parseGreeting("MINDMILL two 00112233445566778899aabbccddeeff"))
         assertNull(MacLauncher.parseGreeting("MINDMILL 1 0011"))
         assertNull(MacLauncher.parseGreeting("HTTP/1.1 400 Bad Request"))
         assertNull(MacLauncher.parseGreeting(null))
@@ -63,6 +67,10 @@ class LauncherProofTest {
     fun saysWhyInWordsForTheLayout() {
         assertTrue(LaunchResult.NO_ANSWER.message("Studio").contains("asleep"))
         assertTrue(LaunchResult.REFUSED.message("Studio").startsWith("Studio said no"))
+        assertTrue(RestartResult.OLD_LAUNCHER.message("Studio").contains("update Mindmill there"))
+        assertTrue(RestartResult.NO_ANSWER.message("Studio").endsWith("Restart Mindmill on Studio."))
+        assertTrue(RestartResult.RESTARTED.ok && RestartResult.STARTED.ok)
+        assertFalse(RestartResult.OLD_LAUNCHER.ok || RestartResult.REFUSED.ok || RestartResult.NO_ANSWER.ok)
     }
 }
 
@@ -74,7 +82,7 @@ class MacLauncherTest {
     private val loopback = InetAddress.getByName("127.0.0.1")
     private val servers = mutableListOf<ServerSocket>()
     private val heard = CopyOnWriteArrayList<String?>()
-    private val launcher = MacLauncher(connectTimeoutMs = 1_000, readTimeoutMs = 500)
+    private val launcher = MacLauncher(connectTimeoutMs = 1_000, readTimeoutMs = 500, restartTimeoutMs = 500)
 
     @After
     fun close() = servers.forEach { runCatching { it.close() } }
@@ -176,5 +184,43 @@ class MacLauncherTest {
     fun triesTheHostsInOrderUntilOneSaysOk() = runBlocking {
         val port = mac { "OK started" }
         assertEquals(LaunchResult.STARTED, launcher.start(listOf("::1", "127.0.0.1"), port, token))
+    }
+
+    @Test
+    fun aVersion2LauncherRestartsMindmillWithTheProof() = runBlocking {
+        val port = mac(greeting = "MINDMILL 2 $nonce") { line -> if (line == "RESTART $proof") "OK restarted" else "NO" }
+        assertEquals(RestartResult.RESTARTED, launcher.restart(listOf("127.0.0.1"), port, token))
+        assertEquals(listOf("RESTART $proof"), heard)
+        assertTrue(heard.none { it?.contains(token) == true })
+    }
+
+    @Test
+    fun aVersion2LauncherStillStartsWithStart() = runBlocking {
+        val port = mac(greeting = "MINDMILL 2 $nonce") { line -> if (line == "START $proof") "OK running" else "NO" }
+        assertEquals(LaunchResult.RUNNING, launcher.start(listOf("127.0.0.1"), port, token))
+    }
+
+    @Test
+    fun restartingWhereMindmillIsClosedStartsIt() = runBlocking {
+        val port = mac(greeting = "MINDMILL 2 $nonce") { "OK started" }
+        assertEquals(RestartResult.STARTED, launcher.restart(listOf("127.0.0.1"), port, token))
+    }
+
+    @Test
+    fun aVersion1LauncherIsNeverAskedToRestart() = runBlocking {
+        val port = mac(greeting = "MINDMILL 1 $nonce") { "OK started" }
+        assertEquals(RestartResult.OLD_LAUNCHER, launcher.restart(listOf("127.0.0.1"), port, token))
+        Thread.sleep(200)
+        assertTrue(heard.none { it?.startsWith("RESTART") == true || it?.startsWith("START") == true })
+    }
+
+    @Test
+    fun aRestartTheLauncherRefusesOrNeverAnswers() = runBlocking {
+        val no = mac(greeting = "MINDMILL 2 $nonce") { "NO" }
+        assertEquals(RestartResult.REFUSED, launcher.restart(listOf("127.0.0.1"), no, token))
+        val quiet = mac(greeting = "MINDMILL 2 $nonce") { null }
+        assertEquals(RestartResult.NO_ANSWER, launcher.restart(listOf("127.0.0.1"), quiet, token))
+        val closed = ServerSocket(0, 1, loopback).use { it.localPort }
+        assertEquals(RestartResult.NO_ANSWER, launcher.restart(listOf("127.0.0.1"), closed, token))
     }
 }

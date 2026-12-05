@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Checklist
@@ -133,7 +134,7 @@ fun HomeScreen(nav: Nav) {
                     QuickAction("Talk", Icons.Default.Mic) { nav.go(Screen.Voice) },
                     QuickAction("Meeting on the Mac", Icons.Default.Groups) { nav.go(Screen.MacMeeting) },
                     QuickAction(if (app.meeting.isLive) "Back to the phone meeting" else "Record on this phone", Icons.Default.RecordVoiceOver) { nav.go(Screen.LiveMeeting) },
-                    QuickAction("New session", Icons.Default.Add) { nav.go(Screen.NewSession(Mode.PLAN.id)) },
+                    QuickAction("New session", Icons.Default.Add) { nav.go(Screen.NewSession(Mode.PLAN.id, ask = false)) },
                     QuickAction("All actions", Icons.Default.Bolt) { nav.go(Screen.AllActions()) },
                 ),
             )
@@ -162,7 +163,7 @@ fun MyWorkScreen(nav: Nav) {
     val (reviews, retryReviews) = rememberLoad { (app.readAction("prs.reviews") { null } as? kotlinx.serialization.json.JsonObject)?.objects("reviews").orEmpty() }
     val build = sessions.value.orEmpty().filter { it.space == "build" && !it.archived }
     val waiting = build.filter { it.needsYou }
-    val running = build.filter { it.busy || it.state == "working" }
+    val running = build.filter { !it.ask && (it.busy || it.state == "working") }
     RefreshList(sessions.refreshing || work.refreshing, { retrySessions(); retryWork(); retryReviews() }) {
         item(key = "hero") {
             val loaded = sessions.value != null
@@ -177,7 +178,7 @@ fun MyWorkScreen(nav: Nav) {
         item(key = "quick") {
             QuickActions(
                 listOf(
-                    QuickAction("New session", Icons.Default.Add) { nav.go(Screen.NewSession(Mode.BUILD.id)) },
+                    QuickAction("New session", Icons.Default.Add) { nav.go(Screen.NewSession(Mode.BUILD.id, ask = false)) },
                     QuickAction("Factories", Icons.Default.PrecisionManufacturing) { nav.go(Screen.Factories) },
                     QuickAction("Test", Icons.Default.Science) { nav.go(Screen.Test) },
                     QuickAction("Pull requests", Icons.AutoMirrored.Filled.MergeType) { nav.go(Screen.PullRequests) },
@@ -236,12 +237,15 @@ private fun rememberSessions(): Pair<Loaded<List<SessionInfo>>, () -> Unit> {
 private fun SessionLine(s: SessionInfo, status: Status, nav: Nav) {
     ListRow(
         s.title,
-        subtitle = listOf(s.factoryText?.let { "Factory: $it" } ?: s.space.replaceFirstChar { it.uppercase() }, s.updatedText)
-            .filter { it.isNotBlank() }.joinToString(" · "),
+        subtitle = listOf(
+            s.factoryText?.let { "Factory: $it" } ?: (if (s.ask) "Question" else s.space.replaceFirstChar { it.uppercase() }),
+            if (s.incognito) "Incognito" else "",
+            s.updatedText,
+        ).filter { it.isNotBlank() }.joinToString(" · "),
         onClick = { nav.go(Screen.SessionChat(s.id, s.title)) },
         leading = {
             val c = statusColors(status)
-            IconBadge(Icons.AutoMirrored.Filled.Chat, c.container, c.content, size = 36.dp)
+            IconBadge(if (s.incognito) Icons.Default.VisibilityOff else Icons.AutoMirrored.Filled.Chat, c.container, c.content, size = 36.dp)
         },
         below = {
             Column {

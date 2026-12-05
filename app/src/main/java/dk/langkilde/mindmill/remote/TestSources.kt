@@ -85,10 +85,13 @@ class BuildFromPicks {
     fun clear() { _picks.value = emptyMap() }
 }
 
-/** `test.log`: what the build and tests printed (the end of it), and the first error line in it. */
-data class BuildLog(val log: String, val firstError: String?) {
+/**
+ * `test.log`: what the build and tests printed (the end of it), and the first error line in it. [live] while it still
+ * builds: ask again every few seconds to follow it.
+ */
+data class BuildLog(val log: String, val firstError: String?, val live: Boolean = false) {
     companion object {
-        fun parse(o: JsonObject) = BuildLog(o.string("log").orEmpty(), o.string("firstError")?.trim()?.takeIf { it.isNotEmpty() })
+        fun parse(o: JsonObject) = BuildLog(o.string("log").orEmpty(), o.string("firstError")?.trim()?.takeIf { it.isNotEmpty() }, o.bool("live") == true)
     }
 }
 
@@ -114,3 +117,14 @@ suspend fun fixBuild(delivery: String, note: String?, newSession: Boolean, call:
 /** `test.deliver` for [target] in [scope]: with [session], the version that Build session works on; without, the Mac's own copy. */
 suspend fun ActionRunner.deliverTest(target: String, scope: String?, session: String?): ActionOutcome =
     run("test.deliver", jsonOf("target" to target, "scope" to scope, "session" to session?.takeIf { it.isNotBlank() }))
+
+/** `test.stop`: stops the build of [target] that runs now; it ends as failed, "You stopped it". */
+suspend fun ActionRunner.stopTest(target: String, scope: String?): ActionOutcome =
+    run("test.stop", jsonOf("target" to target, "scope" to scope))
+
+/** `test.repair`: stops what hangs (builds, Gradle's daemons, dev servers) and reads the Mac's shell settings and tools again. */
+suspend fun ActionRunner.repairTesting(scope: String?): ActionOutcome = run("test.repair", jsonOf("scope" to scope))
+
+/** A Mac older than the action [name] answers that it can't do it. */
+fun ActionOutcome.isMissingAction(name: String): Boolean =
+    status == ActionOutcome.Status.FAILED && speech.trim().replace('’', '\'').startsWith("I can't do $name")

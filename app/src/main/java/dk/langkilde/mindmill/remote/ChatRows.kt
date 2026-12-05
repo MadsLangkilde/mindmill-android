@@ -17,7 +17,8 @@ sealed interface ChatRow {
 }
 
 object ChatRows {
-    private fun quiet(i: ChatItem) = i.role == "tool" || i.role == "status"
+    /** Steps and the app's notes fold; the phone's own notes stay in view. */
+    private fun quiet(i: ChatItem) = !i.local && (i.role == "tool" || i.role == "status")
 
     /** A reply the error or limit right after it repeats word for word: only that one shows. */
     private fun repeated(items: List<ChatItem>, i: Int): Boolean {

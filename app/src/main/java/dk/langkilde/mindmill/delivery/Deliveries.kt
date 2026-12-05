@@ -26,6 +26,7 @@ import dk.langkilde.mindmill.remote.userMessage
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -64,6 +65,8 @@ data class Delivery(
     val fix: DeliveryFix? = null,
     /** The build this one is the fixed version of. */
     val fixes: String? = null,
+    /** Why a failed build failed and what to try. */
+    val diagnosis: Diagnosis? = null,
 ) {
     /** "Build 12 · today 14:32": tells this build from the others of its target. */
     val label: String? get() = BuildLabel.of(number, created)
@@ -88,6 +91,7 @@ data class Delivery(
                 created = o.double("created"), number = o.int("number")?.takeIf { it > 0 },
                 step = o.string("step")?.takeIf { it.isNotBlank() }, fix = o.obj("fix")?.let(DeliveryFix::parse),
                 fixes = o.text("fixes")?.takeIf { it.isNotBlank() },
+                diagnosis = Diagnosis.parse(o.obj("diagnosis")),
             )
         }
 
@@ -145,7 +149,18 @@ data class DeliveryFix(val session: String, val title: String?, val state: State
 sealed interface InstallStep {
     data object NeedsPermission : InstallStep
     data class Downloading(val bytes: Long, val of: Long?) : InstallStep
-    data object Installing : InstallStep
+
+    /** Handed to Android's installer at [sinceMillis]; its answer comes to [InstallResultReceiver]. */
+    data class Installing(val sinceMillis: Long) : InstallStep {
+        /** Android never said how it went (the screen to confirm on didn't open, say): let the user try again. */
+        fun isStuck(nowMillis: Long): Boolean = nowMillis - sinceMillis >= PATIENCE_MS
+
+        companion object {
+            const val PATIENCE_MS = 2 * 60_000L
+            const val STUCK = "Android didn't say whether it installed. Try again."
+        }
+    }
+
     data object Installed : InstallStep
     /** [uninstall]: the app already on the phone that has to go before this build can install. */
     data class Failed(val message: String, val uninstall: String? = null) : InstallStep
@@ -203,6 +218,7 @@ class Deliveries(private val context: Context, private val rpc: RpcChannel, priv
                 state = d.state ?: was?.state?.takeIf { it != "building" },
                 fix = d.fix ?: was?.fix,
                 fixes = d.fixes ?: was?.fixes,
+                diagnosis = d.diagnosis ?: was?.diagnosis,
             )
             listOf(now) + old.filter { it.id != d.id }
         }
@@ -296,8 +312,13 @@ class Deliveries(private val context: Context, private val rpc: RpcChannel, priv
                 } ?: DeliveryAssembler.Progress.Failed("The download took too long.")
                 if (outcome is DeliveryAssembler.Progress.Failed) throw RemoteException("failed", outcome.reason)
             }
-            set(d.id, InstallStep.Installing)
+            val installing = InstallStep.Installing(System.currentTimeMillis())
+            set(d.id, installing)
             withContext(Dispatchers.IO) { ApkInstaller.install(context, file, d.id) }
+            scope.launch {
+                delay(InstallStep.Installing.PATIENCE_MS)
+                if (_steps.value[d.id] === installing) set(d.id, InstallStep.Failed(InstallStep.Installing.STUCK))
+            }
         } catch (e: Exception) {
             file.delete()
             set(d.id, InstallStep.Failed(e.userMessage()))

@@ -24,7 +24,7 @@ class ContinuousRecognizer(
     interface Listener {
         fun onPartial(text: String)
         fun onFinal(text: String)
-        /** With [continuous]: an utterance ended without words. */
+        /** An utterance ended without words; it listens on. */
         fun onNothing() {}
         fun onLanguage(tag: String) {}
         fun onProblem(message: String)
@@ -149,7 +149,7 @@ class ContinuousRecognizer(
             val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
             if (!active) return
             if (text.isBlank()) {
-                if (continuous) listener.onNothing()
+                listener.onNothing()
                 retry(100)
                 return
             }
@@ -168,7 +168,7 @@ class ContinuousRecognizer(
             when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
                     errorsInARow = 0
-                    if (continuous) listener.onNothing()
+                    listener.onNothing()
                     retry(100)
                 }
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {

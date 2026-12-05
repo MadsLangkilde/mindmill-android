@@ -11,6 +11,9 @@ import android.app.Application
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
+import dk.langkilde.mindmill.delivery.BuildProblem
+import dk.langkilde.mindmill.delivery.BuildProgress
+import dk.langkilde.mindmill.delivery.BuildsStarting
 import dk.langkilde.mindmill.delivery.Deliveries
 import dk.langkilde.mindmill.delivery.Delivery
 import dk.langkilde.mindmill.meeting.LiveMeeting
@@ -53,6 +56,7 @@ import dk.langkilde.mindmill.voice.AndroidApiAudio
 import dk.langkilde.mindmill.voice.AndroidKeylessDevice
 import dk.langkilde.mindmill.voice.LiveChat
 import dk.langkilde.mindmill.voice.NewSessionSpec
+import dk.langkilde.mindmill.voice.SayResult
 import dk.langkilde.mindmill.voice.VoiceConfig
 import dk.langkilde.mindmill.voice.VoiceApi
 import dk.langkilde.mindmill.voice.VoiceConversation
@@ -109,7 +113,9 @@ private class RpcVoiceRemote(private val rpc: RpcChannel, private val loadConfig
     override suspend fun start(scope: String?, forceKeyless: Boolean, session: String?, newSession: NewSessionSpec?): Pair<String, VoiceEngine?> {
         val r = rpc.call("voice.start", jsonOf(
             "scope" to scope, "engine" to if (forceKeyless) "keyless" else null, "session" to session,
-            "newSession" to newSession?.let { jsonOf("space" to it.space, "assistant" to it.assistant) },
+            "newSession" to newSession?.let {
+                jsonOf("space" to it.space, "assistant" to it.assistant, "ask" to it.ask.takeIf { a -> a }, "incognito" to it.incognito.takeIf { i -> i })
+            },
         ))
         val conv = r.text("conversation") ?: throw RemoteException("failed", "The Mac didn't start a conversation.")
         if (newSession != null && r.bool("newSession") != true) {
@@ -119,7 +125,7 @@ private class RpcVoiceRemote(private val rpc: RpcChannel, private val loadConfig
         return conv to VoiceEngine.from(r.string("engine"))
     }
     override suspend fun say(conversation: String, text: String) =
-        rpc.call("voice.say", jsonOf("conversation" to conversation, "text" to text)).text("turn")
+        rpc.call("voice.say", jsonOf("conversation" to conversation, "text" to text)).let { SayResult(it.text("turn"), it.bool("queued")) }
     override suspend fun interrupt(conversation: String) { rpc.call("voice.interrupt", jsonOf("conversation" to conversation)) }
     override suspend fun end(conversation: String) { rpc.call("voice.end", jsonOf("conversation" to conversation)) }
     override fun sendFrame(frame: BinaryFrame) = rpc.sendFrame(frame)
@@ -193,7 +199,7 @@ class MindmillApp : Application() {
             done(why, error = true)
         }
         voice.onNewSessionFallback = { spec, why ->
-            liveChat.startNew(spec.space, currentScope, spec.assistant)
+            liveChat.startNew(spec.space, currentScope, spec.assistant, spec.ask, spec.incognito)
             done(why, error = true)
         }
         deliveries = Deliveries(this, rpc, scope)
@@ -307,16 +313,16 @@ class MindmillApp : Application() {
      * the voice model starts the session with the first thing said and carries on in it; otherwise with the phone's
      * own speech, which does the same.
      */
-    fun startLiveNew(space: String, scopeId: String?, assistant: Boolean) {
+    fun startLiveNew(space: String, scopeId: String?, assistant: Boolean, ask: Boolean = false, incognito: Boolean = false) {
         scope.launch {
             val config = runCatching { fetchVoiceConfig() }.getOrNull() ?: _voiceConfig.value
             if (config?.engine == VoiceEngine.API && !settings.value.keylessOnly) {
-                voice.begin(scopeId, keylessOnly = false, newSession = NewSessionSpec(space, assistant))
+                voice.begin(scopeId, keylessOnly = false, newSession = NewSessionSpec(space, assistant, ask, incognito))
                 if (voice.ui.value.active) return@launch
                 voice.ui.value.notice?.let { done("The voice API didn't start, so the phone's own voice is used: $it", error = true) }
                 voice.dismissNotice()
             }
-            liveChat.startNew(space, scopeId, assistant)
+            liveChat.startNew(space, scopeId, assistant, ask, incognito)
         }
     }
 
@@ -339,6 +345,7 @@ class MindmillApp : Application() {
         _notice.value = null
         deliveries.clear()
         _buildsStarting.value = emptySet()
+        askedAt.clear()
         _buildProblems.value = emptyMap()
         buildFrom.clear()
         _instancesMissing.value = false
@@ -427,7 +434,12 @@ class MindmillApp : Application() {
             val name = connection.pairedMacName ?: "the Mac"
             throw RemoteException(ErrorCodes.OFFLINE, "Can't reach $name right now. Check the connection and try again.")
         }
-        return rpc.call(method, params, timeoutMs)
+        return try {
+            rpc.call(method, params, timeoutMs)
+        } catch (e: RemoteException) {
+            if (e.code == ErrorCodes.TIMEOUT) connection.checkResponsive()
+            throw e
+        }
     }
 
     suspend fun runAction(name: String, params: JsonObject = EmptyJson): ActionOutcome = actions.run(name, params)
@@ -479,9 +491,12 @@ class MindmillApp : Application() {
     /** Test targets the phone asked the Mac to build, until the Mac answers. */
     val buildsStarting: StateFlow<Set<String>> = _buildsStarting
 
-    private val _buildProblems = MutableStateFlow<Map<String, String>>(emptyMap())
+    /** When the phone asked for each build in [buildsStarting]. */
+    private val askedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private val _buildProblems = MutableStateFlow<Map<String, BuildProblem>>(emptyMap())
     /** Why asking the Mac for a build failed before it made one, per target, until the next ask. */
-    val buildProblems: StateFlow<Map<String, String>> = _buildProblems
+    val buildProblems: StateFlow<Map<String, BuildProblem>> = _buildProblems
 
     /** Test is on screen: its cards show how builds go, so no notice repeats it. */
     @Volatile var testScreenVisible = false
@@ -491,10 +506,19 @@ class MindmillApp : Application() {
      * awaited far longer than other requests; meanwhile the Test screen lists it as building.
      */
     fun requestTestBuild(target: TestTarget, scopeId: String?, session: String? = null) {
-        if (target.id in _buildsStarting.value) return
+        val mac = connection.pairedMacName ?: "the Mac"
+        if (target.id in _buildsStarting.value) {
+            if (!testScreenVisible) done("$mac is building ${target.title} already.", "Open Test", "test")
+            return
+        }
+        val asked = System.currentTimeMillis()
+        askedAt[target.id] = asked
         _buildsStarting.update { it + target.id }
         _buildProblems.update { it - target.id }
-        val mac = connection.pairedMacName ?: "the Mac"
+        fun noBuild(why: String) {
+            val latest = BuildProgress.latest(target.id, deliveries.list.value.filter { it.scope == null || it.scope == scopeId })
+            _buildProblems.update { it + (target.id to BuildProblem.of(why, latest)) }
+        }
         val apk = target.kind == "apk"
         if (!testScreenVisible) {
             done("Building ${target.title} on $mac. " + if (apk) "It installs on this phone when it's ready." else "Test has it when it's ready.", "Open Test", "test")
@@ -504,7 +528,11 @@ class MindmillApp : Application() {
             bumpRefresh()
         }
         scope.launch {
-            val runner = ActionRunner({ m, p -> call(m, p, TEST_BUILD_TIMEOUT_MS) }, confirmations::ask)
+            var sent = false
+            val runner = ActionRunner({ m, p ->
+                if (rpc.isOpen || connection.awaitConnected(8_000)) sent = true
+                call(m, p, TEST_BUILD_TIMEOUT_MS)
+            }, confirmations::ask)
             try {
                 val o = runner.deliverTest(target.id, scopeId, session)
                 val id = o.data.text("id")
@@ -512,9 +540,7 @@ class MindmillApp : Application() {
                 if (o.status == ActionOutcome.Status.DONE && id != null && !failed && (o.data.string("kind") ?: target.kind) == "apk") {
                     deliveries.installWhenReady(id)
                 }
-                if (o.status == ActionOutcome.Status.FAILED && id == null) {
-                    _buildProblems.update { it + (target.id to o.speech.ifBlank { "Building ${target.title} didn't work." }) }
-                }
+                if (o.status == ActionOutcome.Status.FAILED && id == null) noBuild(o.speech.ifBlank { "Building ${target.title} didn't work." })
                 if (!testScreenVisible) when (o.status) {
                     ActionOutcome.Status.DONE -> when {
                         failed -> done(o.speech.ifBlank { "Building ${target.title} didn't work." }, "Open Test", "test", error = true)
@@ -526,10 +552,14 @@ class MindmillApp : Application() {
                     ActionOutcome.Status.NEEDS_CONFIRMATION -> Unit
                 }
             } catch (e: Exception) {
-                _buildProblems.update { it + (target.id to e.userMessage()) }
+                noBuild(
+                    if (sent && e is RemoteException && e.code == ErrorCodes.OFFLINE) "The connection to $mac closed before it answered. " +
+                        "It may still be building: Test shows how it went once the phone is connected again."
+                    else e.userMessage(),
+                )
                 if (!testScreenVisible) done(e.userMessage(), "Open Test", "test", error = true)
             } finally {
-                _buildsStarting.update { it - target.id }
+                if (askedAt.remove(target.id, asked)) _buildsStarting.update { it - target.id }
                 bumpRefresh()
             }
         }
@@ -551,6 +581,17 @@ class MindmillApp : Application() {
     } catch (e: Exception) {
         done(e.userMessage(), error = true)
         null
+    }
+
+    /**
+     * After `test.status`: a build the phone still waits on that the Mac doesn't list as building (its answer got
+     * lost, Mindmill restarted) isn't starting any more, so the card stops saying it builds.
+     */
+    fun reconcileBuilds(status: JsonObject) {
+        val stale = BuildsStarting.stale(askedAt.toMap(), TestTarget.building(status), TestTarget.saysStates(status), System.currentTimeMillis())
+        if (stale.isEmpty()) return
+        stale.forEach { askedAt.remove(it) }
+        _buildsStarting.update { it - stale }
     }
 
     private val _usage = MutableStateFlow<Usage?>(null)

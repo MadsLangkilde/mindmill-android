@@ -242,16 +242,19 @@ object SessionGroups {
 
     /**
      * Build sessions by scope, in the order of the Mac's projects, then scopes it doesn't list, then those without
-     * one. A helper goes under its lead when the Mac says which. The overview session (the overseer) stays out,
-     * except at the top while it needs the user: "Need you" counts it, so it must be findable.
+     * one. A helper goes under its lead when the Mac says which. Questions asked from Ask Mindmill go in their own
+     * section after the scopes' sessions, never among them. The overview session (the overseer) stays out, except at
+     * the top while it needs the user: "Need you" counts it, so it must be findable.
      */
     fun build(all: List<SessionInfo>, scopes: List<Pair<String, String>>): GroupedSessions {
         val overview = all.filter { it.space == "build" && it.role == "overseer" && !it.archived && it.needsYou }
         val build = all.filter { it.space == "build" && it.role != "overseer" }.sortedByDescending { it.updated }
         val live = build.filter { !it.archived }
         val ids = live.map { it.id }.toSet()
-        val top = live.filter { it.lead == null || it.lead !in ids }
+        val leading = live.filter { it.lead == null || it.lead !in ids }
         val members = live.filter { it.lead != null && it.lead in ids }.groupBy { it.lead }
+        val top = leading.filter { !it.ask }
+        val asks = leading.filter { it.ask }
         val order = scopes.map { it.first }
         val titles = scopes.toMap()
         val buckets = linkedMapOf<String?, MutableList<SessionInfo>>()
@@ -259,15 +262,18 @@ object SessionGroups {
         buckets[null] = mutableListOf()
         top.forEach { s -> buckets.getValue(s.scope?.takeIf(String::isNotBlank)).add(s) }
         val first = if (overview.isEmpty()) emptyList() else listOf(SessionGroup("overview", "Overview", overview.map { SessionRow(it) }))
+        fun rows(list: List<SessionInfo>) = list.flatMap { s -> listOf(SessionRow(s)) + members[s.id].orEmpty().map { SessionRow(it, indent = 1) } }
         val groups = first + buckets.filterValues { it.isNotEmpty() }.map { (scope, list) ->
-            SessionGroup(
-                scope ?: "-",
-                scope?.let { titles[it] ?: it } ?: "No project",
-                list.flatMap { s -> listOf(SessionRow(s)) + members[s.id].orEmpty().map { SessionRow(it, indent = 1) } },
-            )
+            SessionGroup(scope ?: "-", scope?.let { titles[it] ?: it } ?: "No project", rows(list))
         }
-        return GroupedSessions(groups, build.filter { it.archived })
+        val questions = if (asks.isEmpty()) emptyList() else listOf(
+            SessionGroup(QUESTIONS, asks.firstNotNullOfOrNull { it.kindTitle?.takeIf(String::isNotBlank) } ?: "Questions", rows(asks)),
+        )
+        return GroupedSessions(groups + questions, build.filter { it.archived })
     }
+
+    /** Build's section for what was asked from Ask Mindmill; an id no scope has. */
+    const val QUESTIONS = ":questions"
 
     fun stateTitle(state: String): String = when (state) {
         "working" -> "Working"

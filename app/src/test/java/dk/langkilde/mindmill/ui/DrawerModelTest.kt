@@ -29,4 +29,16 @@ class DrawerModelTest {
         val asking = all.map { if (it.id == "ov") s("ov", space = "build", updated = 60.0, role = "overseer", needs = true) else it }
         assertEquals(listOf("ov", "b2", "b1"), DrawerModel.sessions(asking, Mode.BUILD).map { it.id })
     }
+
+    @Test fun buildsQuestionsStayOutOfTheWorkUnlessTheyNeedYou() {
+        val all = listOf(
+            s("b1", space = "build", updated = 40.0),
+            s("q1", space = "build", updated = 50.0).copy(ask = true),
+            s("q2", space = "build", updated = 5.0, needs = true).copy(ask = true, keeping = "incognito"),
+            s("pq", updated = 30.0).copy(ask = true),
+        )
+        assertEquals(listOf("q2", "b1"), DrawerModel.sessions(all, Mode.BUILD).map { it.id })
+        assertEquals("the Sessions screen still lists it", 1, DrawerModel.hidden(all, Mode.BUILD))
+        assertEquals(listOf("pq"), DrawerModel.sessions(all, Mode.PLAN).map { it.id })
+    }
 }

@@ -1,11 +1,23 @@
 package dk.langkilde.mindmill.delivery
 
+import dk.langkilde.mindmill.remote.TestTarget
+
 /**
  * Where one target's latest build is, for its card on Test: the steps from building on the Mac to installed on this
  * phone, each done, going on, failed or still to come, and the one thing to do next. Everything about that build
- * shows here, in this order, so nothing about it pops up anywhere else.
+ * shows here, in this order, so nothing about it pops up anywhere else. A failed build says why ([diagnosis]) and
+ * offers its [fixes]; [offerFix]: a session can be asked to fix it (`test.fix`); [note] is why asking for another
+ * build failed while one is still under way.
  */
-data class BuildProgress(val steps: List<Step>, val next: Next, val headline: Headline, val offerFix: Boolean = false) {
+data class BuildProgress(
+    val steps: List<Step>,
+    val next: Next,
+    val headline: Headline,
+    val fixes: List<Diagnosis.Fix> = emptyList(),
+    val diagnosis: Diagnosis? = null,
+    val note: String? = null,
+    val offerFix: Boolean = false,
+) {
     enum class State { TODO, ACTIVE, DONE, FAILED }
 
     /** [bar]: a progress bar, filled to [progress] when the size is known. */
@@ -33,30 +45,45 @@ data class BuildProgress(val steps: List<Step>, val next: Next, val headline: He
         FIXING("Being fixed"), FIX_WAITS("The fix needs you"),
     }
 
+    val isBuilding: Boolean get() = headline == Headline.BUILDING
+
     companion object {
         /**
-         * [latest]: the target's newest build; [step]: how installing it on this phone goes; [asking]: the phone just
-         * asked for a build the Mac doesn't list yet; [askFailed]: why asking for one failed before there was a build.
+         * [latest]: the build the card shows (see [onCard]); [step]: how installing it on this phone goes; [asking]: the
+         * phone just asked for a build the Mac doesn't list yet; [askFailed]: why asking for one failed; [working]: what
+         * the Mac says it is doing for the target now. [nowMillis] times a build under way and an install that hangs.
          */
-        fun of(kind: String?, mac: String, latest: Delivery?, step: InstallStep?, asking: Boolean, askFailed: String?): BuildProgress {
+        fun of(
+            kind: String?, mac: String, latest: Delivery?, step: InstallStep?, asking: Boolean, askFailed: String?,
+            working: TestTarget.Working? = null, nowMillis: Long = System.currentTimeMillis(),
+        ): BuildProgress {
             val apk = (latest?.kind ?: kind) == "apk"
             val buildTitle = when {
                 !apk && (latest?.kind ?: kind) == "url" -> "Start it on $mac"
                 else -> "Build on $mac"
             }
-            if (asking || latest?.isBuilding == true) {
-                val title = if (latest?.isBuilding == true && latest.fixes != null) "Build the fixed version on $mac" else buildTitle
-                val detail = latest?.step?.takeIf { latest.isBuilding } ?: "This can take a few minutes."
+            if (asking || working != null || latest?.isBuilding == true) {
+                val building = latest?.takeIf { it.isBuilding }
+                val title = if (building?.fixes != null) "Build the fixed version on $mac" else buildTitle
+                val since = working?.since ?: building?.created
+                val detail = listOfNotNull(
+                    working?.step ?: building?.step,
+                    since?.let { "for " + elapsed(((nowMillis / 1000.0) - it).toLong()) },
+                ).joinToString(" · ").ifEmpty { "This can take a few minutes." }
                 val steps = listOf(Step(title, State.ACTIVE, detail)) + if (apk) after(State.TODO, State.TODO) else emptyList()
-                return BuildProgress(steps, Next.WAIT, Headline.BUILDING)
+                return BuildProgress(steps, Next.WAIT, Headline.BUILDING, note = askFailed)
             }
-            if (latest == null) {
-                val steps = askFailed?.let { listOf(Step(buildTitle, State.FAILED, it)) }.orEmpty()
-                return BuildProgress(steps, Next.BUILD, if (askFailed != null) Headline.BUILD_FAILED else Headline.NONE)
+            if (askFailed != null) {
+                return BuildProgress(listOf(Step(buildTitle, State.FAILED, askFailed)), Next.BUILD, Headline.BUILD_FAILED, listOf(Diagnosis.Fix.RETRY))
             }
+            if (latest == null) return BuildProgress(emptyList(), Next.BUILD, Headline.NONE)
             latest.fix?.takeIf { it.pending || it.state == DeliveryFix.State.BUILDING }?.let { fix -> return fixing(latest, fix, buildTitle, mac, apk) }
             if (latest.hasFailed) {
-                return BuildProgress(listOf(Step(buildTitle, State.FAILED, latest.message ?: "The build failed.")), Next.BUILD, Headline.BUILD_FAILED, offerFix = true)
+                val d = latest.diagnosis
+                return BuildProgress(
+                    listOf(Step(buildTitle, State.FAILED, d?.title ?: latest.message ?: "The build failed.")), Next.BUILD, Headline.BUILD_FAILED,
+                    d?.fixes?.takeIf { it.isNotEmpty() } ?: listOf(Diagnosis.Fix.RETRY), d, offerFix = true,
+                )
             }
             val built = Step(buildTitle, State.DONE)
             if (!apk) return BuildProgress(listOf(built), Next.OPEN, Headline.OPEN)
@@ -66,7 +93,10 @@ data class BuildProgress(val steps: List<Step>, val next: Next, val headline: He
                         Step(INSTALL, State.TODO)),
                     Next.WAIT, Headline.INSTALLING,
                 )
-                InstallStep.Installing -> BuildProgress(
+                is InstallStep.Installing -> if (step.isStuck(nowMillis)) BuildProgress(
+                    listOf(built, Step(SEND, State.DONE), Step(INSTALL, State.FAILED, InstallStep.Installing.STUCK)),
+                    Next.INSTALL, Headline.NOT_INSTALLED,
+                ) else BuildProgress(
                     listOf(built, Step(SEND, State.DONE), Step(INSTALL, State.ACTIVE, "If Android asks, confirm on the screen that opens.")),
                     Next.WAIT, Headline.INSTALLING,
                 )
@@ -92,7 +122,7 @@ data class BuildProgress(val steps: List<Step>, val next: Next, val headline: He
 
         /** A session works on what went wrong with [latest]; then the Mac builds the fixed version and sends it. */
         private fun fixing(latest: Delivery, fix: DeliveryFix, buildTitle: String, mac: String, apk: Boolean): BuildProgress {
-            val broken = if (latest.hasFailed) listOf(Step(buildTitle, State.FAILED, latest.message ?: "The build failed."))
+            val broken = if (latest.hasFailed) listOf(Step(buildTitle, State.FAILED, latest.diagnosis?.title ?: latest.message ?: "The build failed."))
             else listOf(Step(buildTitle, State.DONE), Step(INSTALL, State.FAILED, latest.message ?: "It didn't install."))
             val who = fix.title?.let { "“$it”" } ?: "A session"
             val (fixStep, next, headline) = when (fix.state) {
@@ -110,6 +140,23 @@ data class BuildProgress(val steps: List<Step>, val next: Next, val headline: He
         private const val SEND = "Send it to this phone"
         private const val INSTALL = "Install it"
         private fun after(send: State, install: State) = listOf(Step(SEND, send), Step(INSTALL, install))
+
+        /**
+         * The build a target's card shows: its [latest] one, unless asking for a newer one failed ([problem]) and nothing
+         * builds now. Then the card shows that failure, and the older build goes with the earlier ones.
+         */
+        fun onCard(latest: Delivery?, problem: BuildProblem?, working: TestTarget.Working?): Delivery? =
+            if (problem != null && problem.appliesTo(latest) && working == null && latest?.isBuilding != true) null else latest
+
+        /** "45 s", "3 min", "1 h 5 min": how long a build has run. */
+        fun elapsed(seconds: Long): String {
+            val s = seconds.coerceAtLeast(0)
+            return when {
+                s < 60 -> "$s s"
+                s < 3_600 -> "${s / 60} min"
+                else -> "${s / 3_600} h" + (s % 3_600 / 60).let { if (it > 0) " $it min" else "" }
+            }
+        }
 
         /** The newest build of [target], by when the Mac started it, else the order the list has. */
         fun latest(target: String, deliveries: List<Delivery>): Delivery? =

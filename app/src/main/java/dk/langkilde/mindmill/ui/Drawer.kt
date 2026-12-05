@@ -64,12 +64,11 @@ object DrawerModel {
 
     /**
      * The mode's sessions for the drawer: every one that needs the user first (newest first), then the [recent] most
-     * recently touched others. Archived ones stay out, and so does Build's overview session unless it needs the user.
+     * recently touched others. Archived ones stay out, and so do Build's overview session and its questions from Ask
+     * Mindmill unless they need the user: the work is what Build lists here.
      */
     fun sessions(all: List<SessionInfo>, mode: Mode, recent: Int = 8): List<SessionInfo> {
-        val mine = all.filter { s ->
-            !s.archived && (if (mode == Mode.BUILD) s.space == "build" && (s.role != "overseer" || s.needsYou) else s.space != "build")
-        }.sortedByDescending { it.updated }
+        val mine = all.filter { inDrawer(it, mode) }.sortedByDescending { it.updated }
         val needs = mine.filter { it.needsYou }
         return needs + mine.filter { !it.needsYou }.take(recent)
     }
@@ -78,6 +77,11 @@ object DrawerModel {
     fun hidden(all: List<SessionInfo>, mode: Mode, recent: Int = 8): Int =
         all.count { !it.archived && (if (mode == Mode.BUILD) it.space == "build" && (it.role != "overseer" || it.needsYou) else it.space != "build") } -
             sessions(all, mode, recent).size
+
+    private fun inDrawer(s: SessionInfo, mode: Mode): Boolean = !s.archived && when (mode) {
+        Mode.BUILD -> s.space == "build" && (s.needsYou || (s.role != "overseer" && !s.ask))
+        else -> s.space != "build"
+    }
 }
 
 /** Opening from the drawer: a session or a new one takes the place of the one on screen instead of piling up. */
@@ -148,7 +152,7 @@ fun DrawerContent(
 
         HorizontalDivider(Modifier.padding(vertical = 8.dp, horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
         DrawerRow("New session", Icons.Default.Add, selected = state.top is Screen.NewSession) {
-            nav.go(Screen.NewSession(mode.id)); close()
+            nav.go(Screen.NewSession(mode.id, ask = false)); close()
         }
         Row(
             Modifier.fillMaxWidth().padding(start = 16.dp, top = 12.dp, bottom = 2.dp),
@@ -231,9 +235,12 @@ private fun DrawerSessionRow(s: SessionInfo, open: Boolean, onClick: () -> Unit)
     NavigationDrawerItem(
         label = {
             Column(Modifier.padding(vertical = 6.dp)) {
-                Text(s.title, style = MaterialTheme.typography.bodyMedium, maxLines = 2,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    fontWeight = if (s.needsYou) FontWeight.SemiBold else null)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (s.incognito) IncognitoMark(Modifier.padding(end = 4.dp).size(14.dp))
+                    Text(s.title, style = MaterialTheme.typography.bodyMedium, maxLines = 2,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        fontWeight = if (s.needsYou) FontWeight.SemiBold else null)
+                }
                 val status = when {
                     s.needsYou -> listOfNotNull(s.waitsFor ?: SessionGroups.stateTitle(s.state.ifBlank { "waiting" }), s.factoryName).joinToString(" · ")
                     s.busy || s.state == "working" -> "Working"
